@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>可安的今日任务栏</title>
+  <link rel="icon" href="icon.svg">
+  <link rel="stylesheet" href="window.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icon.svg" alt="" class="brand-icon">
+        <div>
+          <strong>可安的今日任务栏</strong>
+          <small>独立桌面窗 · 拖动系统标题栏移动</small>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span id="saveState" class="save-state" role="status">正在连接…</span>
+        <button id="reminderToggle" class="ghost-btn reminder-toggle" type="button" aria-pressed="true" title="任务到点会提醒；点一下关掉提醒">🔔 提醒：开</button>
+        <button id="settingsBtn" class="ghost-btn setting-toggle" type="button" aria-expanded="false" aria-controls="settingsPanel" title="设置、使用说明和功能介绍">⚙ 设置</button>
+        <button id="refreshBtn" class="ghost-btn" type="button" title="重新读取本机保存的任务栏">刷新</button>
+      </div>
+    </header>
+    <section id="settingsPanel" class="settings-panel" hidden aria-label="设置、使用说明和功能介绍">
+      <div class="settings-head">
+        <h2>⚙ 设置与使用说明</h2>
+        <button id="settingsClose" class="ghost-btn" type="button">收起</button>
+      </div>
+      <section class="settings-sec">
+        <h3>使用说明</h3>
+        <ol class="settings-list">
+          <li>点「＋ 新增任务」记一件事；卡片上直接改索引、时间、状态、任务名、权重、负责会话和进度，显示窗口在「详情」里。</li>
+          <li>点状态格在「已完成 / 未完成 / 任务进行中 / 任务有疑问」间移动；进行中超过设置分钟数会自动归到「任务有疑问」。</li>
+          <li>每件事可选权重：1级 简单做完就行、2级 需要认真做完、3级 需要持续跟进、4级 优先级较高·持续跟进、5级 最高优先级·持续跟进。</li>
+          <li>展开「详情 · 内容 / 进度 / 备注」可写内容、结果和两栏备注；点「🗑」再确认可删掉一条。</li>
+          <li>标为「已完成」时，如果设置里开着自动生成报告，就会写一份完成报告；关掉后可在卡片里点「生成报告」，报告也能自己改。</li>
+          <li>「负责会话」选好后，到点或点卡片上的「⏰ 提醒」都会把提醒发给那个会话；没指定就只在任务栏弹提醒。</li>
+          <li>绑定负责会话后，卡片上会显示「本任务累计 N tok · 约 ¥X 人民币」：从绑定那一刻起统计该会话的新增模型用量；金额按官方价估算，不是账单。</li>
+          <li>「日历」按天切换；「弹到桌面」开独立小窗；「A− / A+」缩放；「缩成球」收起。改动自动保存，两扇窗约 3 秒同步。</li>
+        </ol>
+      </section>
+      <section class="settings-sec">
+        <h3>功能介绍</h3>
+        <ul class="settings-list">
+          <li>四种状态：已完成、未完成、任务进行中、任务有疑问；进行中超时自动转疑问。</li>
+          <li>到点提醒与手动提醒：弹出提醒条并响提示音；负责会话会真的收到一条任务提醒。</li>
+          <li>会话选择：自动列出 DSH 会话，按侧栏工作区分组、隐藏已归档；可手动扫描，也可在看板里新建会话。</li>
+          <li>日历与按天记录：每天的任务各自保存，还可记下今天实际干了什么、花了多少钱。</li>
+          <li>权重、完成报告和自启动：权重 1–5 级；完成后按需写报告；DSH 启动可自动弹出桌面小窗。</li>
+          <li>任务用量：绑定负责会话后，卡片上显示这条任务累计的 token 和按 DeepSeek 官方价估算的人民币；从绑定该负责会话时起计，只算它之后的新增模型用量。悬停可看未缓存输入、缓存命中、输出等明细；预估不是账单。</li>
+          <li>任务内容可折叠，卡片只留关键项；DSH 浮层与独立桌面窗共用同一份数据。</li>
+        </ul>
+      </section>
+      <section class="settings-sec">
+        <h3>设置</h3>
+        <div class="settings-row">
+          <span>🔔 到点提醒（到点弹提醒条并通知负责会话）</span>
+          <button id="settingsReminder" class="ghost-btn" type="button" aria-pressed="true">已开启</button>
+        </div>
+        <div class="settings-row">
+          <span>📝 完成时自动生成报告</span>
+          <button id="settingsAutoReport" class="ghost-btn" type="button" aria-pressed="true">已开启</button>
+        </div>
+        <div class="settings-row">
+          <span>🚀 自启动（DSH 启动后自动弹出桌面小窗）</span>
+          <button id="settingsAutoStart" class="ghost-btn" type="button" aria-pressed="true">已开启</button>
+        </div>
+        <div class="settings-row">
+          <label for="settingsDoing">进行中超过多少分钟自动转「任务有疑问」</label>
+          <span class="settings-inline">
+            <input id="settingsDoing" class="minutes-input" type="number" min="1" max="1440" aria-label="进行中超时分钟数">
+            <span>分钟</span>
+            <button id="settingsDoingSave" class="ghost-btn save-minutes" type="button">保存</button>
+          </span>
+        </div>
+        <div id="settingsDoingError" class="settings-error" role="alert" hidden></div>
+        <p class="settings-hint">设置保存在本机，两扇窗自动同步。</p>
+      </section>
+    </section>
+    <div id="fatal" class="fatal" hidden>
+      <div class="fatal-icon">!</div>
+      <h1>暂时打不开任务栏</h1>
+      <p id="fatalText">正在读取本机保存的记录…</p>
+      <button id="retryBtn" class="primary-btn" type="button">重试</button>
+    </div>
+    <main id="board" class="board"></main>
+    <div id="reminderBanner" class="reminder-banner" role="alert" aria-live="assertive" hidden></div>
+    <div id="toast" class="toast" role="alert" hidden></div>
+  </div>
+  <script src="window.js"></script>
+</body>
+</html>

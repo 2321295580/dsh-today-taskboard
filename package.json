@@ -1,0 +1,52 @@
+{
+  "name": "@dsh-local/view-26c325e0-8b34-487c-bc19-72e8fb511475",
+  "version": "1.11.1",
+  "private": false,
+  "license": "MIT",
+  "homepage": "https://github.com/2321295580/dsh-today-taskboard#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/2321295580/dsh-today-taskboard.git"
+  },
+  "bugs": {
+    "url": "https://github.com/2321295580/dsh-today-taskboard/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "taskboard",
+    "calendar",
+    "reminder",
+    "productivity"
+  ],
+  "type": "module",
+  "description": "可安的今日任务栏：浮在 DSH 上的可拖动、可缩放、可收成圆球的任务浮层，带月历、到点提醒并可叫醒负责会话、任务进行中自动转疑问、任务索引、1–5 级权重、完成报告、自启动、会话选择、设置面板、独立桌面窗口和每条任务的累计 token / 官方价估算花费，按天记录任务、实际和花销。",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "seed.js",
+    "client.js",
+    "window.html",
+    "window.css",
+    "window.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
+  }
+}
