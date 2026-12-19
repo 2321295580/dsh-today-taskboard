@@ -1,6 +1,6 @@
 {
   "name": "@dsh-local/view-26c325e0-8b34-487c-bc19-72e8fb511475",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "private": false,
   "license": "MIT",
   "homepage": "https://github.com/2321295580/dsh-today-taskboard#readme",
@@ -20,7 +20,7 @@
     "productivity"
   ],
   "type": "module",
-  "description": "可安的今日任务栏：浮在 DSH 上的可拖动、可缩放、可收成圆球的任务浮层，带月历、到点提醒并可叫醒负责会话、任务进行中自动转疑问、任务索引、1–5 级权重、完成报告、自启动、会话选择、设置面板、独立桌面窗口和每条任务的累计 token / 官方价估算花费；内置 AI 工作流程和 today_taskboard 工具，让接入的 AI 接到任务先建任务、开始、完成与归类。",
+  "description": "可安的今日任务栏：浮在 DSH 上的可拖动、可缩放、可收成圆球的任务浮层，带月历、到点提醒并可叫醒负责会话、任务进行中自动转疑问、任务索引、大任务/子任务收起展开、1–5 级权重、完成报告、自启动、会话选择、设置面板、单实例独立桌面窗口和按任务进行中时段单独计量的 token / 官方价估算花费；内置 AI 工作流程和 today_taskboard 工具，让接入的 AI 接到任务先建任务、开始、完成与归类。",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

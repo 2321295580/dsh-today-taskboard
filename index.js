@@ -37,6 +37,7 @@ const DESKTOP_WINDOW_FILES = Object.freeze({
   'icon.svg': ['icon.svg', 'image/svg+xml; charset=utf-8'],
 })
 let desktopWindow = null
+let desktopWindowOpening = null
 const REMINDER_WINDOW_MS = 15 * 60 * 1000
 const REMINDER_REPEAT_MS = 60 * 1000
 const REMINDER_CHECK_MS = 10 * 1000
@@ -174,7 +175,26 @@ export function sanitizeBoard(input, forcedDate) {
       displayWindow,
       responsibleSession,
       responsibleSessionId: text(source.responsibleSessionId, 200).trim(),
+      isBig: source.isBig === true,
+      parentId: text(source.parentId, 140).trim(),
+      collapsed: source.collapsed === true,
     })
+  }
+  // One level only: a big task is a top-level container; a subtask has no children.
+  // Any task that is itself referenced as a parent cannot also have a parent.
+  const parentIds = new Set(cleanTasks.map((task) => task.parentId).filter(Boolean))
+  const byId = new Map(cleanTasks.map((task) => [task.id, task]))
+  for (const task of cleanTasks) {
+    if (task.parentId && (parentIds.has(task.id) || task.parentId === task.id)) task.parentId = ''
+  }
+  for (const task of cleanTasks) {
+    if (!task.parentId) continue
+    const parent = byId.get(task.parentId)
+    if (!parent || parent.id === task.id) {
+      task.parentId = ''
+    } else {
+      parent.isBig = true
+    }
   }
   const day = input.day && typeof input.day === 'object' ? input.day : {}
   return {
@@ -263,8 +283,80 @@ function emptyUsageTotals() {
   return { uncachedInputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
 }
 
+function cleanUsageTotals(source) {
+  const totals = emptyUsageTotals()
+  if (!source || typeof source !== 'object') return totals
+  for (const key of USAGE_BUCKETS) {
+    const n = Number(source[key])
+    totals[key] = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+  }
+  return totals
+}
+
+function addUsageTotals(a, b) {
+  const totals = emptyUsageTotals()
+  for (const key of USAGE_BUCKETS) totals[key] = (Number(a && a[key]) || 0) + (Number(b && b[key]) || 0)
+  return totals
+}
+
+function diffUsageTotals(current, baseline) {
+  const totals = emptyUsageTotals()
+  for (const key of USAGE_BUCKETS) {
+    const diff = (Number(current && current[key]) || 0) - (Number(baseline && baseline[key]) || 0)
+    totals[key] = Math.max(0, diff)
+  }
+  return totals
+}
+
+function roundMoney(value) {
+  return Math.round((Number(value) || 0) * 1e6) / 1e6
+}
+
+/**
+ * v2: each task owns its own accumulated usage.
+ * entry = { sessionId, totals, costCny, costUnknown, model, startedAt, lastAt,
+ *           active: null | { at, totals, model } }
+ * `active` is the baseline of the current "任务进行中" interval. Nothing is
+ * charged to a task while it is merely assigned / open / done.
+ */
 function freshUsageBaselineState() {
-  return { version: 1, baselines: {} }
+  return { version: 2, tasks: {} }
+}
+
+function normalizeUsageEntry(item) {
+  if (!item || typeof item !== 'object') return null
+  const sessionId = text(item.sessionId, 200).trim()
+  if (!sessionId || !/^[A-Za-z0-9._-]{1,200}$/.test(sessionId)) return null
+  const rawStarted = Number(item.startedAt !== undefined ? item.startedAt : item.at)
+  if (!Number.isFinite(rawStarted) || rawStarted <= 0) return null
+  const toStamp = (value, fallback) => {
+    const n = Number(value)
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : fallback
+  }
+  const startedAt = Math.round(rawStarted)
+  const lastAt = toStamp(item.lastAt, startedAt)
+  const model = text(item.model, 80) || 'deepseek-flash'
+  const entry = {
+    sessionId,
+    totals: cleanUsageTotals(item.totals),
+    costCny: Number.isFinite(Number(item.costCny)) && Number(item.costCny) > 0 ? Number(item.costCny) : 0,
+    costUnknown: item.costUnknown === true,
+    model,
+    startedAt,
+    lastAt,
+    active: null,
+  }
+  if (item.active && typeof item.active === 'object') {
+    const rawAt = Number(item.active.at)
+    if (Number.isFinite(rawAt) && rawAt > 0) {
+      entry.active = {
+        at: Math.round(rawAt),
+        totals: cleanUsageTotals(item.active.totals),
+        model: text(item.active.model, 80) || model,
+      }
+    }
+  }
+  return entry
 }
 
 function loadUsageBaselineState() {
@@ -273,21 +365,17 @@ function loadUsageBaselineState() {
   const state = freshUsageBaselineState()
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
-    if (raw && typeof raw === 'object' && raw.baselines && typeof raw.baselines === 'object' && !Array.isArray(raw.baselines)) {
+    // v1 measured everything since the session was assigned, which made every
+    // task sharing that session report exactly the same amount. Those buckets
+    // cannot be split retroactively, so v1 is intentionally not carried over.
+    if (raw && raw.version === 2 && raw.tasks && typeof raw.tasks === 'object' && !Array.isArray(raw.tasks)) {
       let count = 0
-      for (const [taskId, item] of Object.entries(raw.baselines)) {
+      for (const [taskId, item] of Object.entries(raw.tasks)) {
         if (count >= MAX_TASKS * MAX_DAYS) break
-        if (!item || typeof item !== 'object') continue
-        const sessionId = text(item.sessionId, 200).trim()
-        const at = Number(item.at)
-        const totals = emptyUsageTotals()
-        const source = item.totals && typeof item.totals === 'object' ? item.totals : {}
-        for (const key of USAGE_BUCKETS) {
-          const n = Number(source[key])
-          totals[key] = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
-        }
-        if (!sessionId || !/^[A-Za-z0-9._-]{1,200}$/.test(sessionId) || !Number.isFinite(at) || at <= 0) continue
-        state.baselines[text(taskId, 140).trim()] = { sessionId, at: Math.round(at), totals, model: text(item.model, 80) }
+        const entry = normalizeUsageEntry(item)
+        const id = text(taskId, 140).trim()
+        if (!id || !entry) continue
+        state.tasks[id] = entry
         count += 1
       }
     }
@@ -377,73 +465,132 @@ function iterPlannerTasks(planner) {
   return list
 }
 
-/** Create or reset a task's start marker when it gets (or changes) a session. */
+/**
+ * Keep per-task usage in step with the board.
+ *
+ * - A task starts a metering interval only when its status becomes `doing`.
+ * - Leaving `doing` (done/open/question or doing timeout) closes and banks the
+ *   interval. Resuming starts a fresh baseline, so every task accumulates only
+ *   what was used during its own "进行中" periods.
+ * - Changing/removing the responsible session resets that task's accumulator.
+ *   The JSON file is ours; DSH session files are only ever read.
+ */
 export function ensureUsageBaselines(planner, now = Date.now()) {
   const state = loadUsageBaselineState()
   const seen = new Set()
+  const cache = new Map()
+  const readCached = (sessionId) => {
+    if (!cache.has(sessionId)) cache.set(sessionId, readSessionUsage(sessionId))
+    return cache.get(sessionId)
+  }
   let changed = false
   for (const task of iterPlannerTasks(planner)) {
     if (seen.has(task.id)) continue
     seen.add(task.id)
     const sessionId = text(task.responsibleSessionId, 200).trim()
+    let entry = state.tasks[task.id]
     if (!sessionId) {
-      if (state.baselines[task.id]) { delete state.baselines[task.id]; changed = true }
+      if (entry) { delete state.tasks[task.id]; changed = true }
       continue
     }
-    const baseline = state.baselines[task.id]
-    if (!baseline || baseline.sessionId !== sessionId) {
-      const current = readSessionUsage(sessionId)
-      state.baselines[task.id] = {
-        sessionId,
-        at: Math.round(now),
-        totals: current ? current.totals : emptyUsageTotals(),
-        model: current ? current.model : '',
+    if (entry && entry.sessionId !== sessionId) {
+      delete state.tasks[task.id]
+      entry = undefined
+      changed = true
+    }
+    const doing = task.status === 'doing'
+    if (doing) {
+      if (!entry) {
+        const current = readCached(sessionId)
+        const model = (current && current.model) || 'deepseek-flash'
+        state.tasks[task.id] = {
+          sessionId,
+          totals: emptyUsageTotals(),
+          costCny: 0,
+          costUnknown: false,
+          model,
+          startedAt: Math.round(now),
+          lastAt: Math.round(now),
+          active: { at: Math.round(now), totals: current ? { ...current.totals } : emptyUsageTotals(), model },
+        }
+        changed = true
+      } else if (!entry.active) {
+        const current = readCached(sessionId)
+        const model = (current && current.model) || entry.model || 'deepseek-flash'
+        entry.active = { at: Math.round(now), totals: current ? { ...current.totals } : emptyUsageTotals(), model }
+        entry.model = model
+        changed = true
       }
+    } else if (entry && entry.active) {
+      const active = entry.active
+      const current = readCached(sessionId)
+      const delta = current ? diffUsageTotals(current.totals, active.totals) : emptyUsageTotals()
+      entry.totals = addUsageTotals(entry.totals, delta)
+      const segmentCost = usageCostCny(delta, active.model || entry.model, now)
+      if (segmentCost === null) entry.costUnknown = true
+      else entry.costCny = roundMoney((entry.costCny || 0) + segmentCost)
+      entry.model = (current && current.model) || active.model || entry.model || 'deepseek-flash'
+      entry.active = null
+      entry.lastAt = Math.round(now)
       changed = true
     }
   }
-  for (const id of Object.keys(state.baselines)) {
-    if (!seen.has(id)) { delete state.baselines[id]; changed = true }
+  for (const id of Object.keys(state.tasks)) {
+    if (!seen.has(id)) { delete state.tasks[id]; changed = true }
   }
   if (changed) saveUsageBaselineState(state)
   return changed
 }
 
 /**
- * Token and estimated CNY delta for every task with a responsible session.
- * Tasks without one are intentionally absent (the UI says "未计量").
+ * Per-task tokens and estimated CNY. A task is present once it has started a
+ * "进行中" interval at least once. Tasks still open/done without any interval
+ * are intentionally absent (the UI says "未开始计量").
  */
 export function usageSnapshot(planner, now = Date.now()) {
   try { ensureUsageBaselines(planner, now) } catch {}
   const state = loadUsageBaselineState()
   const result = {}
   const cache = new Map()
+  const readCached = (sessionId) => {
+    if (!cache.has(sessionId)) cache.set(sessionId, readSessionUsage(sessionId))
+    return cache.get(sessionId)
+  }
   for (const task of iterPlannerTasks(planner)) {
     const sessionId = text(task.responsibleSessionId, 200).trim()
     if (!sessionId) continue
-    const baseline = state.baselines[task.id]
-    if (!baseline || baseline.sessionId !== sessionId) continue
-    let current = cache.get(sessionId)
-    if (current === undefined) {
-      current = readSessionUsage(sessionId)
-      cache.set(sessionId, current)
+    const entry = state.tasks[task.id]
+    if (!entry || entry.sessionId !== sessionId) continue
+    let totals = { ...entry.totals }
+    let costCny = Number(entry.costCny) || 0
+    let costKnown = entry.costUnknown !== true
+    let model = entry.model || 'deepseek-flash'
+    let at = entry.startedAt
+    let updatedAt = entry.lastAt || entry.startedAt
+    const active = !!entry.active
+    if (entry.active) {
+      const current = readCached(sessionId)
+      const delta = diffUsageTotals(current ? current.totals : emptyUsageTotals(), entry.active.totals)
+      totals = addUsageTotals(totals, delta)
+      model = (current && current.model) || entry.active.model || model
+      const segmentCost = usageCostCny(delta, entry.active.model || model, now)
+      if (segmentCost === null) costKnown = false
+      else costCny += segmentCost
+      at = entry.active.at
+      updatedAt = Math.round(now)
     }
-    const tokens = emptyUsageTotals()
     let total = 0
-    for (const key of USAGE_BUCKETS) {
-      const diff = (current ? current.totals[key] : 0) - baseline.totals[key]
-      tokens[key] = Math.max(0, diff)
-      total += tokens[key]
-    }
-    const model = (current && current.model) || baseline.model || 'deepseek-flash'
-    const cost = usageCostCny(tokens, model, now)
+    for (const key of USAGE_BUCKETS) total += totals[key]
     result[task.id] = {
       sessionId,
-      at: baseline.at,
+      at,
+      startedAt: entry.startedAt,
+      updatedAt,
+      active,
       model,
       peak: isUsagePeak(now),
-      tokens: { ...tokens, total },
-      costCny: cost === null ? null : Math.round(cost * 1e6) / 1e6,
+      tokens: { ...totals, total },
+      costCny: costKnown ? roundMoney(costCny) : null,
     }
   }
   return result
@@ -1161,7 +1308,13 @@ function readBody(req) {
 function closeDesktopWindowServer() {
   const state = desktopWindow
   desktopWindow = null
+  desktopWindowOpening = null
   if (!state || !state.server) return
+  // This child belongs to this plugin instance. Close it while unloading so
+  // a hot reload never leaves a stale (and duplicate) taskboard window.
+  if (state.child && state.child.exitCode === null) {
+    try { state.child.kill() } catch {}
+  }
   try { if (typeof state.server.closeAllConnections === 'function') state.server.closeAllConnections() } catch {}
   try { state.server.close() } catch {}
 }
@@ -1186,6 +1339,7 @@ async function handleDesktopWindowRequest(state, req, res) {
       sendWindowText(res, 404, 'Not found')
       return
     }
+    state.lastSeenAt = Date.now()
     const relative = url.pathname.slice(base.length)
     if (relative === 'reminder') {
       await handleReminderRequest(req, res)
@@ -1256,7 +1410,10 @@ async function handleDesktopWindowRequest(state, req, res) {
 
 async function ensureDesktopWindowServer() {
   if (desktopWindow && desktopWindow.server && desktopWindow.server.listening) return desktopWindow
-  const state = { token: randomBytes(24).toString('hex'), server: null, url: '' }
+  const state = {
+    token: randomBytes(24).toString('hex'), server: null, url: '',
+    child: null, browser: '', launchedAt: 0, lastSeenAt: 0,
+  }
   const server = createServer((req, res) => { handleDesktopWindowRequest(state, req, res) })
   await new Promise((resolve, reject) => {
     const onError = (error) => { server.removeListener('listening', onListening); reject(error) }
@@ -1315,19 +1472,38 @@ function spawnDetached(command, args, windowsHide) {
       if (settled) return
       settled = true
       try { child.unref() } catch {}
-      resolve()
+      resolve(child)
     })
   })
 }
 
-async function openDesktopWindow() {
+function desktopWindowIsOpen(state) {
+  if (!state) return false
+  if (state.child) return state.child.exitCode === null
+  // Fallback browser tabs keep polling /state; a recent poll means one is open.
+  return Date.now() - (Number(state.lastSeenAt) || 0) < 9000
+}
+
+function focusDesktopWindow(pid) {
+  if (process.platform !== 'win32' || !Number.isInteger(pid) || pid <= 0) return
+  try {
+    const helper = spawn('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-Command',
+      `$ws = New-Object -ComObject WScript.Shell; [void] $ws.AppActivate(${pid})`,
+    ], { detached: true, stdio: 'ignore', windowsHide: true })
+    helper.on('error', () => {})
+    helper.unref()
+  } catch {}
+}
+
+async function launchDesktopWindow() {
   const state = await ensureDesktopWindowServer()
   const browser = browserCandidates().find((candidate) => existsSync(candidate))
   if (browser) {
     try {
       const profileDir = path.join(path.dirname(dataFile()), 'desktop-window-profile')
       mkdirSync(profileDir, { recursive: true, mode: 0o700 })
-      await spawnDetached(browser, [
+      const child = await spawnDetached(browser, [
         `--app=${state.url}`,
         `--user-data-dir=${profileDir}`,
         '--inprivate',
@@ -1336,15 +1512,52 @@ async function openDesktopWindow() {
         '--no-default-browser-check',
         '--disable-sync',
       ], false)
-      return { ok: true, windowed: true, browser: path.basename(browser) }
-    } catch {}
+      if (desktopWindow !== state) {
+        // Plugin was unloaded while the browser was starting.
+        try { child.kill() } catch {}
+        throw Object.assign(new Error('任务栏已卸载'), { disposed: true })
+      } else {
+        state.child = child
+        state.browser = path.basename(browser)
+        state.launchedAt = Date.now()
+        state.lastSeenAt = state.launchedAt
+        child.once('exit', () => {
+          if (state.child === child) {
+            state.child = null
+            state.lastSeenAt = 0
+          }
+        })
+        return { ok: true, windowed: true, reused: false, browser: state.browser }
+      }
+    } catch (error) {
+      if (error && error.disposed) throw error
+    }
   }
   try {
     // No app window available: a normal browser tab also runs the same page.
     await spawnDetached('cmd.exe', ['/c', 'start', '', state.url], true)
-    return { ok: true, windowed: false }
+    state.launchedAt = Date.now()
+    state.lastSeenAt = state.launchedAt
+    return { ok: true, windowed: false, reused: false }
   } catch (error) {
     throw Object.assign(new Error('没能打开桌面窗口：' + String((error && error.message) || error).slice(0, 160)), { status: 500 })
+  }
+}
+
+async function openDesktopWindow() {
+  // One desktop window per task board. The DSH overlay is a separate inline
+  // view, not another pop-out; repeated pop-out clicks reuse the same window.
+  if (desktopWindow && desktopWindowIsOpen(desktopWindow)) {
+    focusDesktopWindow(desktopWindow.child && desktopWindow.child.pid)
+    return { ok: true, windowed: true, reused: true, browser: desktopWindow.browser || '' }
+  }
+  if (desktopWindowOpening) return desktopWindowOpening
+  const opening = launchDesktopWindow()
+  desktopWindowOpening = opening
+  try {
+    return await opening
+  } finally {
+    if (desktopWindowOpening === opening) desktopWindowOpening = null
   }
 }
 
@@ -1439,6 +1652,7 @@ const TASKBOARD_WORKFLOW_PROMPT = [
   '   - title 简明；content 写清交付物、约束和验收标准。',
   '   - time 是提醒时间，格式 HH:mm：用户约定了时间就照填；没说就选一个合理的后续时间（不要填当前或过去时间，除非用户明确要求马上提醒）；未填时工具默认一小时后。',
   '   - weight 按用户对优先级的说明选 1–5：1 简单做完就行；2 需要认真做完；3 需要持续跟进；4 优先级较高、持续跟进；5 最高优先级、持续跟进。',
+  '   - 大任务（可收起展开的容器）先 `add` 时带 `isBig:true`；其子任务 `add` 时带 `parentId:"大任务id"`。只支持一层：子任务不能再当父任务；大任务整体也能 update/complete。',
   '2. 开始处理时调用 `action:"start"`（用 add 返回的 id 或 list 里的 id/index），任务进入「任务进行中」，可同时带 progress。',
   '3. 过程中在里程碑调用 `action:"update"` 更新 progress / result / keanNote。用户备注只记录用户本人提出的要求，不要替用户写。',
   '4. 完成时调用 `action:"complete"`，必须带 result（做了什么、结果如何），并尽量带 keanNote（过程、验证、遗留）。别只口头说完成而不写任务栏。',
@@ -1457,7 +1671,7 @@ const TASKBOARD_TOOL_OUTPUT = {
 
 const TASKBOARD_TOOL_SPEC = {
   name: TASKBOARD_TOOL_NAME,
-  description: '维护「可安的今日任务栏」：list 看任务；add 接到任务先登记（负责会话默认=当前会话）；start 开始做→任务进行中；update 改进度/内容/结果等；complete 完成→已完成（要填 result）；question 卡住或要问用户→任务有疑问（keanNote 写清问题）。这是持久化到任务栏的唯一入口。',
+  description: '维护「可安的今日任务栏」：list 看任务；add 接到任务先登记（负责会话默认=当前会话；可带 isBig:true 建大任务、parentId 挂子任务）；start 开始做→任务进行中（此期间才单独计量 token/花费）；update 改字段；complete 完成→已完成（要填 result）；question 卡住或要问用户→任务有疑问（keanNote 写清问题）。这是持久化到任务栏的唯一入口。',
   parameters: {
     type: 'object',
     properties: {
@@ -1484,6 +1698,9 @@ const TASKBOARD_TOOL_SPEC = {
       responsibleSessionId: { type: 'string', description: '负责会话 id；空字符串=不指派；add 时省略=绑定当前会话' },
       responsibleSession: { type: 'string', description: '负责会话标题（一般不用传；传 responsibleSessionId 会自动取标题）' },
       displayWindow: { type: 'string', description: '在哪个窗口显示，默认“主窗口”' },
+      isBig: { type: 'boolean', description: '是否大任务（可挂子任务的容器）。先 add 大任务时传 true；普通任务不传' },
+      parentId: { type: 'string', description: '上级大任务的 id。子任务 add 时传大任务 id；update 时传空字符串可改成独立任务' },
+      collapsed: { type: 'boolean', description: '大任务时是否收起（true=收起子任务，false=展开）；普通任务忽略' },
     },
     required: ['action'],
     additionalProperties: false,
@@ -1599,6 +1816,9 @@ function taskboardTaskView(task) {
     responsibleSession: task.responsibleSession || '',
     responsibleSessionId: task.responsibleSessionId || '',
     displayWindow: task.displayWindow,
+    isBig: task.isBig === true,
+    parentId: task.parentId || '',
+    collapsed: task.collapsed === true,
   }
 }
 
@@ -1607,12 +1827,19 @@ function taskboardSummary(planner, dateKey) {
   const tasks = [...board.tasks].sort((a, b) => a.index - b.index)
   const counts = { done: 0, open: 0, doing: 0, question: 0 }
   for (const task of tasks) counts[task.status] = (counts[task.status] || 0) + 1
+  const taskIds = new Set(tasks.map((task) => task.id))
+  const rootCounts = { done: 0, open: 0, doing: 0, question: 0 }
+  for (const task of tasks) {
+    if (task.parentId && taskIds.has(task.parentId)) continue
+    rootCounts[task.status] = (rootCounts[task.status] || 0) + 1
+  }
   return {
     ok: true,
     date: dateKey,
     activeDate: planner.activeDate,
     days: Object.keys(planner.days).sort(),
     counts,
+    rootCounts,
     actual: board.day.actual,
     spent: board.day.spent,
     tasks: tasks.map(taskboardTaskView),
@@ -1698,6 +1925,9 @@ function applyTaskboardPatch(task, patch, dateKey, settings, now) {
   }
   if (patch.responsibleSession !== undefined) next.responsibleSession = String(patch.responsibleSession).trim().slice(0, 120)
   if (patch.responsibleSessionId !== undefined) next.responsibleSessionId = String(patch.responsibleSessionId).trim().slice(0, 200)
+  if (patch.isBig !== undefined) next.isBig = patch.isBig === true
+  if (patch.parentId !== undefined) next.parentId = String(patch.parentId || '').trim().slice(0, 140)
+  if (patch.collapsed !== undefined) next.collapsed = patch.collapsed === true
   if (patch.weight !== undefined) next.weight = clampTaskboardWeight(patch.weight, next.weight)
   if (patch.progress !== undefined) next.progress = clampTaskboardProgress(patch.progress, next.progress)
   if (patch.status !== undefined) {
@@ -1748,6 +1978,15 @@ export async function executeTaskboardTool(input, exec) {
       planner.days[dateKey] = sanitizeBoard({ date: dateKey, day: {}, tasks: [] }, dateKey)
     }
     const board = planner.days[dateKey]
+    const wantsBig = args.isBig === true
+    const parentId = typeof args.parentId === 'string' ? args.parentId.trim().slice(0, 140) : ''
+    let parentTask = null
+    if (parentId) {
+      if (wantsBig) throw new Error('大任务不能再挂到另一个任务下面；只支持一级子任务')
+      parentTask = board.tasks.find((item) => item.id === parentId)
+      if (!parentTask) throw new Error('找不到 parentId=' + parentId + ' 的大任务；先 list 看看任务 id')
+      if (parentTask.parentId) throw new Error('只能把子任务挂到一级大任务下面，不能挂到别的子任务下')
+    }
     const status = args.status === undefined ? 'open' : normalizeTaskboardStatus(args.status)
     if (!status) throw new Error('status 只能是 open、doing、done、question')
     const task = {
@@ -1768,6 +2007,9 @@ export async function executeTaskboardTool(input, exec) {
       displayWindow: typeof args.displayWindow === 'string' && args.displayWindow.trim() ? args.displayWindow.trim().slice(0, 80) : '主窗口',
       responsibleSession: '',
       responsibleSessionId: '',
+      isBig: wantsBig,
+      parentId,
+      collapsed: false,
     }
     if (status === 'done' && !task.result) throw new Error('创建时如果要直接归已完成，需要 result 写清结果')
     if (status === 'question' && !task.keanNote) throw new Error('创建时如果要直接归任务有疑问，需要用 keanNote 写清卡点')
@@ -1778,6 +2020,14 @@ export async function executeTaskboardTool(input, exec) {
     }
     const sessionChoice = (await taskboardSessionPatch(addArgs, sessions)) || defaultTaskboardSession(exec, sessions)
     Object.assign(task, sessionChoice)
+    if (parentTask) {
+      parentTask.isBig = true
+      parentTask.collapsed = false
+      if (parentTask.status === 'done' && status !== 'done') {
+        parentTask.status = 'open'
+        parentTask.doingSince = null
+      }
+    }
     if (task.report.trim()) task.reportAt = now
     if (task.status === 'done' && settings.autoReport && !task.report.trim()) {
       task.report = composeTaskboardReport(task, dateKey, now)
@@ -1810,6 +2060,39 @@ export async function executeTaskboardTool(input, exec) {
   if (args.status !== undefined && action === 'update') patch.status = args.status
   const sessionChoice = await taskboardSessionPatch(args, sessions)
   if (sessionChoice) Object.assign(patch, sessionChoice)
+  const boardNow = planner.days[dateKey]
+  if (args.collapsed !== undefined) {
+    if (typeof args.collapsed !== 'boolean') throw new Error('collapsed 只能是 true 或 false')
+    patch.collapsed = args.collapsed
+  }
+  if (args.isBig !== undefined) {
+    if (typeof args.isBig !== 'boolean') throw new Error('isBig 只能是 true 或 false')
+    patch.isBig = args.isBig
+  }
+  if (Object.prototype.hasOwnProperty.call(args, 'parentId')) {
+    const pid = typeof args.parentId === 'string' ? args.parentId.trim().slice(0, 140) : ''
+    if (pid && pid === current.id) throw new Error('任务不能把自己当作上级大任务')
+    if (pid) {
+      if (current.isBig || patch.isBig === true) throw new Error('大任务不能挂到另一个任务下面；只支持一级子任务')
+      if (args.isBig === true) throw new Error('大任务不能再挂到另一个任务下面；只支持一级子任务')
+      const parent = boardNow.tasks.find((item) => item.id === pid)
+      if (!parent) throw new Error('找不到 parentId=' + pid + ' 的大任务；先 list 看看任务 id')
+      if (parent.parentId) throw new Error('只能把子任务挂到一级大任务下面，不能挂到别的子任务下')
+      parent.isBig = true
+      parent.collapsed = false
+      if (parent.status === 'done') {
+        parent.status = 'open'
+        parent.doingSince = null
+      }
+    }
+    patch.parentId = pid
+  }
+  if (patch.isBig === true && current.parentId && !Object.prototype.hasOwnProperty.call(args, 'parentId')) {
+    throw new Error('子任务不能直接改成大任务；请先把 parentId 设为空字符串')
+  }
+  if (patch.isBig === false && boardNow.tasks.some((item) => item.parentId === current.id)) {
+    throw new Error('这个大任务下面还有子任务，不能取消大任务')
+  }
 
   if (action === 'start') patch.status = 'doing'
   if (action === 'complete') {

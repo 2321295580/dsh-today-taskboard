@@ -701,13 +701,14 @@
     return Math.min(9999, Math.floor(highest) + 1)
   }
 
-  function addTask() {
+  function addTask(parentId) {
     const entry = currentDay()
+    const parent = parentId ? entry.tasks.find((item) => item.id === parentId && item.isBig && !item.parentId) : null
     const now = new Date()
     const id = (window.crypto && typeof window.crypto.randomUUID === 'function')
       ? window.crypto.randomUUID()
       : 'task-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
-    const initialStatus = TABS.some((item) => item.key === state.tab) ? state.tab : 'open'
+    const initialStatus = parent ? 'open' : (TABS.some((item) => item.key === state.tab) ? state.tab : 'open')
     const task = {
       id,
       index: nextTaskIndex(entry.tasks),
@@ -718,6 +719,54 @@
       doingSince: initialStatus === 'doing' ? Date.now() : null,
       progress: 0,
       weight: 1,
+      isBig: false,
+      parentId: parent ? parent.id : '',
+      collapsed: false,
+      report: '',
+      reportAt: null,
+      displayWindow: state.filter === ALL ? DEFAULT_WINDOW : state.filter,
+      responsibleSession: '',
+      responsibleSessionId: '',
+      result: '',
+      userNote: '',
+      keanNote: '',
+    }
+    if (parent) {
+      parent.collapsed = false
+      if (parent.status === 'done' || parent.status === 'question') parent.status = 'open'
+    }
+    entry.tasks.push(task)
+    state.planner.activeDate = state.activeDate
+    markDirty()
+    render(false)
+    requestAnimationFrame(() => {
+      const input = $('task-title-' + id)
+      if (input) {
+        input.scrollIntoView({ block: 'center' })
+        input.focus()
+      }
+    })
+  }
+
+  function addBigTask() {
+    const entry = currentDay()
+    const now = new Date()
+    const id = (window.crypto && typeof window.crypto.randomUUID === 'function')
+      ? window.crypto.randomUUID()
+      : 'task-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+    const task = {
+      id,
+      index: nextTaskIndex(entry.tasks),
+      time: pad2(now.getHours()) + ':' + pad2(now.getMinutes()),
+      title: '',
+      content: '',
+      status: 'open',
+      doingSince: null,
+      progress: 0,
+      weight: 1,
+      isBig: true,
+      parentId: '',
+      collapsed: false,
       report: '',
       reportAt: null,
       displayWindow: state.filter === ALL ? DEFAULT_WINDOW : state.filter,
@@ -733,10 +782,7 @@
     render(false)
     requestAnimationFrame(() => {
       const input = $('task-title-' + id)
-      if (input) {
-        input.scrollIntoView({ block: 'center' })
-        input.focus()
-      }
+      if (input) { input.scrollIntoView({ block: 'center' }); input.focus() }
     })
   }
 
@@ -744,12 +790,20 @@
     const entry = currentDay()
     const index = entry.tasks.findIndex((task) => task.id === id)
     if (index < 0) { state.pendingDeleteId = null; render(false); return }
-    entry.tasks.splice(index, 1)
+    const removing = new Set([id])
+    let grew = true
+    while (grew) {
+      grew = false
+      for (const task of entry.tasks) {
+        if (!removing.has(task.id) && task.parentId && removing.has(task.parentId)) { removing.add(task.id); grew = true }
+      }
+    }
+    entry.tasks = entry.tasks.filter((task) => !removing.has(task.id))
     state.pendingDeleteId = null
-    state.openNotes.delete(id)
+    for (const removedId of removing) state.openNotes.delete(removedId)
     markDirty()
     render(false)
-    showToast('已删除这条任务')
+    showToast(removing.size > 1 ? `已删除大任务和它的 ${removing.size - 1} 条子任务` : '已删除这条任务')
   }
 
   function noteCountText(task) {
@@ -781,8 +835,9 @@
     const planner = state.planner
     const entry = currentDay()
     const allTasks = entry.tasks
+    const rootTasks = allTasks.filter((task) => !task.parentId || !allTasks.some((parent) => parent.id === task.parentId))
     const counts = { done: 0, open: 0, doing: 0, question: 0 }
-    for (const task of allTasks) {
+    for (const task of rootTasks) {
       if (counts[task.status] !== undefined) counts[task.status] += 1
     }
     const selectedDate = parseKey(state.activeDate)
@@ -832,6 +887,7 @@
           onClick: () => { if (!state.sessionsMeta.loading) void loadSessions(false, true) },
         }, state.sessionsMeta.loading ? '正在扫描会话…' : '↻ 扫描 · ' + state.sessions.length + ' 个会话' +
           (state.sessionsMeta.archivedHidden ? '（隐藏归档 ' + state.sessionsMeta.archivedHidden + '）' : '')),
+        h('button', { type: 'button', class: 'pill-btn add-big-btn', id: 'addBigTaskBtn', onClick: addBigTask }, '＋ 大任务'),
         h('button', { type: 'button', class: 'primary-btn add-btn', id: 'addTaskBtn', onClick: addTask }, '＋ 新增任务')))
     stack.append(hero)
 
@@ -911,7 +967,7 @@
       h('span', { class: 'filter-label' }, '显示窗口'), chipRow))
 
     const tabMeta = TABS.find((item) => item.key === state.tab) || TABS[1]
-    const visible = allTasks.filter((task) => task.status === state.tab &&
+    const visible = rootTasks.filter((task) => task.status === state.tab &&
       (state.filter === ALL || (task.displayWindow || DEFAULT_WINDOW) === state.filter))
     stack.append(h('div', { class: 'group-title' },
       h('span', { class: 'group-dot' }),
@@ -928,7 +984,7 @@
       stack.append(empty)
     } else {
       const list = h('div', { class: 'tasks', id: 'tbk-group-panel', role: 'tabpanel', 'aria-labelledby': 'tbk-tab-' + state.tab })
-      for (const task of visible) list.append(buildTaskCard(task))
+      for (const task of visible) list.append(buildTaskCard(task, allTasks))
       stack.append(list)
     }
 
@@ -1030,11 +1086,14 @@
     return section
   }
 
-  function buildTaskCard(task) {
+  function buildTaskCard(task, allTasks) {
+    const all = allTasks || currentDay().tasks
+    const isBig = Boolean(task.isBig && !task.parentId)
+    const children = isBig ? all.filter((item) => item.parentId === task.id) : []
     const weight = weightOf(task)
     const card = h('article', {
-      class: 'task-card status-' + (task.status || 'open') + ' weight-' + weight, id: 'task-card-' + task.id,
-      dataset: { id: task.id, status: task.status || 'open', weight: String(weight) },
+      class: 'task-card status-' + (task.status || 'open') + ' weight-' + weight + (isBig ? ' is-big' : '') + (task.parentId ? ' is-subtask' : ''), id: 'task-card-' + task.id,
+      dataset: { id: task.id, status: task.status || 'open', weight: String(weight), big: isBig ? 'true' : 'false' },
     })
     const head = h('div', { class: 'task-head' })
     head.append(h('input', {
@@ -1080,7 +1139,7 @@
     statusSelect.value = task.status || 'open'
     head.append(statusSelect)
     if (state.pendingDeleteId === task.id) {
-      head.append(h('span', { class: 'confirm-text' }, '删这条？'))
+      head.append(h('span', { class: 'confirm-text' }, children.length ? `删这组（含 ${children.length} 条子任务）？` : '删这条？'))
       head.append(h('button', {
         type: 'button', class: 'danger-btn', 'data-action': 'confirm-delete', onClick: () => deleteTask(task.id),
       }, '确认删除'))
@@ -1105,6 +1164,27 @@
       value: task.title || '', placeholder: '任务名', 'aria-label': '任务名',
       onInput: (event) => { task.title = event.target.value; markDirty() },
     }))
+    if (isBig) {
+      const doneChildren = children.filter((child) => child.status === 'done').length
+      const avg = children.length ? Math.round(children.reduce((sum, child) => sum + Math.max(0, Math.min(100, Number(child.progress) || 0)), 0) / children.length) : 0
+      const meta = children.length
+        ? `大任务 · ${children.length} 条子任务 · 已完成 ${doneChildren} · 平均进度 ${avg}%`
+        : '大任务 · 还没有子任务'
+      card.append(h('div', { class: 'big-meta', id: 'big-meta-' + task.id }, meta))
+      const bigActions = h('div', { class: 'big-actions' },
+        h('button', {
+          type: 'button', class: 'pill-btn add-sub-btn', 'data-action': 'add-subtask', 'data-parent': task.id,
+          onClick: () => { task.collapsed = false; markDirty(); addTask(task.id) },
+        }, '＋ 子任务'))
+      if (children.length) {
+        bigActions.append(h('button', {
+          type: 'button', class: 'pill-btn big-toggle-btn', 'data-action': 'toggle-collapse', 'data-parent': task.id,
+          'aria-expanded': task.collapsed ? 'false' : 'true',
+          onClick: () => { task.collapsed = !task.collapsed; markDirty(); render(false) },
+        }, task.collapsed ? '▸ 展开' : '▾ 收起'))
+      }
+      card.append(bigActions)
+    }
     const progressValue = Math.max(0, Math.min(100, Number(task.progress) || 0))
     const progressText = h('span', { class: 'quick-progress' }, '进度 ' + progressValue + '%')
     const progressDetail = h('span', { class: 'progress-value' }, progressValue + '%')
@@ -1189,21 +1269,91 @@
         h('span', { class: 'field-label' }, '负责会话'), sessionSelect),
       progressText))
     const usageInfo = task.responsibleSessionId && state.usage ? state.usage[task.id] : null
-    if (!task.responsibleSessionId) {
-      card.append(h('div', { class: 'usage-line usage-line--muted' }, '用量：绑定负责会话后开始统计 token 与花费'))
+    if (isBig && children.length) {
+      const own = state.usage && state.usage[task.id]
+      const infos = (own ? [own] : []).concat(children.map((child) => state.usage && state.usage[child.id]).filter(Boolean))
+      if (!infos.length) {
+        const anyAssigned = task.responsibleSessionId || children.some((child) => child.responsibleSessionId)
+        card.append(h('div', { class: 'usage-line usage-line--muted' },
+          anyAssigned ? '大任务合计：子任务还没开始计量' : '大任务合计：负责会话开始「任务进行中」后才统计 token 与花费'))
+      } else {
+        const totals = { uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, total: 0 }
+        let cost = 0
+        let unknownPrice = false
+        let anyActive = false
+        const models = new Set()
+        for (const info of infos) {
+          const t = info.tokens || {}
+          for (const key of Object.keys(totals)) totals[key] += Number(t[key]) || 0
+          if (info.costCny === null || info.costCny === undefined) unknownPrice = true
+          else cost += Number(info.costCny) || 0
+          if (info.active) anyActive = true
+          if (info.model) models.add(info.model)
+        }
+        const title = '本大任务合计（自身与子任务相加）：' +
+          '未缓存输入 ' + formatTokens(totals.uncachedInputTokens) + ' tok · 缓存命中 ' + formatTokens(totals.cacheReadTokens) +
+          ' tok · 输出 ' + formatTokens(totals.outputTokens) + ' tok · 合计 ' + formatTokens(totals.total) + ' tok' +
+          (models.size ? ' · ' + [...models].join(' / ') : '') + ' · 只累计各任务处于「任务进行中」时的模型用量，官方价估算，不是账单'
+        const main = h('span', { class: 'usage-main' }, '本大任务合计 ')
+        main.append(h('strong', null, formatTokens(totals.total)), ' tok · ')
+        if (unknownPrice) main.append('含暂无价目模型')
+        else main.append(h('strong', null, '约 ' + formatCny(cost) + ' 人民币'))
+        const sub = `${infos.length} 项用量相加 · ${anyActive ? '含进行中任务实时估算' : '已结算'} · 官方价估算，不是账单`
+        card.append(h('div', { class: 'usage-line', title }, main, h('span', { class: 'usage-sub' }, sub)))
+      }
+    } else if (!task.responsibleSessionId) {
+      card.append(h('div', { class: 'usage-line usage-line--muted' }, '用量：绑定负责会话后，只在「任务进行中」期间统计 token 与花费'))
     } else if (!usageInfo) {
-      card.append(h('div', { class: 'usage-line usage-line--muted' }, '用量：正在统计…'))
+      card.append(h('div', { class: 'usage-line usage-line--muted' }, task.status === 'doing'
+        ? '用量：任务进行中，正在统计…'
+        : '用量：还没开始计量（任务进入「任务进行中」后才开始）'))
     } else {
-      const main = h('span', { class: 'usage-main' }, '本任务累计 ')
+      const active = Boolean(usageInfo.active)
+      const main = h('span', { class: 'usage-main' }, active ? '本任务进行中 · 已用 ' : '本任务累计 ')
       main.append(h('strong', null, formatTokens(usageInfo.tokens && usageInfo.tokens.total)), ' tok · ')
       if (usageInfo.costCny === null || usageInfo.costCny === undefined) main.append('暂无该模型价目')
       else main.append(h('strong', null, '约 ' + formatCny(usageInfo.costCny) + ' 人民币'))
       const sub = (usageInfo.model ? usageInfo.model + ' · ' : '') + (usageInfo.peak ? '峰时价' : '谷时价') +
-        (usageInfo.at ? ' · 自 ' + usageClock(usageInfo.at) + ' 绑定起' : '') + ' · 官方价估算，不是账单'
+        (active ? ' · 只在任务进行中累计，点其他状态会结算冻结' : ' · 已结算冻结，再次开始会另起一段') +
+        (usageInfo.at ? ' · 本次自 ' + usageClock(usageInfo.at) + ' 起' : '') + ' · 官方价估算，不是账单'
       card.append(h('div', { class: 'usage-line', title: usageTitle(usageInfo) }, main, h('span', { class: 'usage-sub' }, sub)))
     }
+    let parentSelect = null
+    if (!isBig) {
+      const parentChoices = [h('option', { value: '' }, '无（顶层任务）')]
+      for (const big of all) {
+        if (big.isBig && !big.parentId && big.id !== task.id) {
+          parentChoices.push(h('option', { value: big.id }, '#' + (big.index ?? '') + ' ' + (big.title || '（大任务未命名）')))
+        }
+      }
+      if (task.parentId && !all.some((big) => big.id === task.parentId && big.isBig)) {
+        parentChoices.push(h('option', { value: task.parentId }, '（原上级已不在）'))
+      }
+      parentSelect = h('label', { class: 'field parent-field' },
+        h('span', { class: 'field-label' }, '上级大任务'),
+        h('select', {
+          class: 'status-select parent-select', 'data-field': 'parentId', 'aria-label': '上级大任务',
+          onChange: (event) => {
+            const nextId = event.target.value
+            if (!nextId) {
+              task.parentId = ''
+            } else {
+              const nextParent = all.find((item) => item.id === nextId && item.isBig && !item.parentId)
+              if (nextParent) {
+                task.parentId = nextParent.id
+                nextParent.collapsed = false
+                if (nextParent.status === 'done' || nextParent.status === 'question') nextParent.status = 'open'
+              }
+            }
+            markDirty()
+            render(false)
+          },
+        }, ...parentChoices))
+      const parentControl = parentSelect.querySelector('select')
+      if (parentControl) parentControl.value = task.parentId || ''
+    }
     card.append(h('details', { class: 'task-notes task-details' },
-      h('summary', null, h('span', { class: 'notes-label' }, '详情 · 内容 / 进度 / 显示窗口')),
+      h('summary', null, h('span', { class: 'notes-label' }, '详情 · 内容 / 进度 / 显示窗口 / 上级')),
       h('div', { class: 'notes-body' },
         h('label', { class: 'field' },
           h('span', { class: 'field-label' }, '内容'),
@@ -1222,7 +1372,8 @@
               type: 'text', class: 'input', list: 'windowOptions', value: task.displayWindow || DEFAULT_WINDOW,
               placeholder: '主窗口', 'aria-label': '显示窗口', dataset: { field: 'displayWindow' },
               onInput: (event) => { task.displayWindow = event.target.value; markDirty() },
-            }))))))
+            })),
+          parentSelect))))
     const filled = h('span', { class: 'filled-count' }, noteCountText(task))
     const details = h('details', { class: 'task-notes', dataset: { id: task.id }, open: state.openNotes.has(task.id), onToggle: (event) => {
       if (event.target.open) state.openNotes.add(task.id)
@@ -1270,6 +1421,11 @@
           onInput: (event) => { task.report = event.target.value; markDirty() },
         }))
       card.append(reportArea)
+    }
+    if (isBig && children.length && !task.collapsed) {
+      const subtasks = h('div', { class: 'subtasks', role: 'group', 'aria-label': (task.title || '大任务') + ' 的子任务', 'data-parent': task.id })
+      for (const child of children) subtasks.append(buildTaskCard(child, all))
+      card.append(subtasks)
     }
     return card
   }

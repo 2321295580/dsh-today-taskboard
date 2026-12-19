@@ -422,6 +422,19 @@ select optgroup { color: #9fc6ef; font-weight: 700; }
 .usage-sub { font-size: 10.5px; color: var(--dim); }
 .usage-line--muted { justify-content: flex-start; border-style: dashed; font-size: 10.5px; color: var(--dim); }
 
+.hero-bottom { flex-wrap: wrap; row-gap: 6px; justify-content: flex-start; }
+.hero-bottom .count-chip { margin-right: auto; }
+.add-big-btn { white-space: nowrap; padding: 6px 10px; border-radius: 10px; border-color: rgba(133, 195, 255, 0.5); background: rgba(37, 79, 126, 0.66); color: #e9f5ff; font-size: 12px; }
+.task-card.is-big { border-color: rgba(125, 174, 255, 0.46); background: linear-gradient(165deg, rgba(22, 50, 85, 0.94), rgba(12, 29, 53, 0.95)); }
+.big-meta { margin-top: -3px; font-size: 10.5px; line-height: 1.45; color: #9cbfe8; }
+.big-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.big-actions .pill-btn { padding: 3px 10px; font-size: 11px; }
+.subtasks { display: flex; flex-direction: column; gap: 8px; margin-top: 2px; padding-left: 9px; border-left: 2px solid rgba(111, 175, 255, 0.36); }
+.subtasks > .task-card { border-radius: 12px; background: rgba(8, 22, 40, 0.64); }
+.task-card.is-subtask .task-title-input { font-size: 13.5px; }
+.parent-field { grid-column: 1 / -1; }
+.parent-field .status-select { width: 100%; height: 29px; padding: 4px 8px; }
+
 @media (max-width: 390px) {
   .topbar { padding: 9px 10px; }
   .brand small { display: none; }
