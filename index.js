@@ -1413,6 +1413,451 @@ export function createHandler() {
   }
 }
 
+/* ----------------------------------------------------------------------------
+ * Agent workflow: a global instruction section + one tool to maintain the board.
+ *
+ * The UI alone can't make an AI remember the board when another user installs
+ * the plugin. This section is injected into every agent's system prompt, and
+ * `today_taskboard` is the only tool an AI needs to list, create, start,
+ * update, complete or question a task. It writes the same board.json as the UI.
+ * ------------------------------------------------------------------------- */
+const TASKBOARD_TOOL_NAME = 'today_taskboard'
+const TASKBOARD_STATUS_LABEL = {
+  done: '已完成', open: '未完成', doing: '任务进行中', question: '任务有疑问',
+}
+const TASKBOARD_WEIGHT_LABEL = {
+  1: '1级 · 简单做完就行',
+  2: '2级 · 需要认真做完',
+  3: '3级 · 需要持续跟进',
+  4: '4级 · 优先级较高·持续跟进',
+  5: '5级 · 最高优先级·持续跟进',
+}
+const TASKBOARD_WORKFLOW_PROMPT = [
+  '## 今日任务栏：接任务的固定流程（插件自动写入）',
+  '当「可安的今日任务栏」插件启用时，用户交给你一项需要实际动手完成的任务，或要求你持续推进一件事，必须用 `today_taskboard` 工具在任务栏留痕。纯聊天、简单问答、确认信息不需要建任务。',
+  '1. 接到任务，先调用 `today_taskboard({action:"add", title, content, time, weight})` 创建任务。默认归到今天，负责会话自动绑定当前会话；不要绕过工具直接改 board.json。',
+  '   - title 简明；content 写清交付物、约束和验收标准。',
+  '   - time 是提醒时间，格式 HH:mm：用户约定了时间就照填；没说就选一个合理的后续时间（不要填当前或过去时间，除非用户明确要求马上提醒）；未填时工具默认一小时后。',
+  '   - weight 按用户对优先级的说明选 1–5：1 简单做完就行；2 需要认真做完；3 需要持续跟进；4 优先级较高、持续跟进；5 最高优先级、持续跟进。',
+  '2. 开始处理时调用 `action:"start"`（用 add 返回的 id 或 list 里的 id/index），任务进入「任务进行中」，可同时带 progress。',
+  '3. 过程中在里程碑调用 `action:"update"` 更新 progress / result / keanNote。用户备注只记录用户本人提出的要求，不要替用户写。',
+  '4. 完成时调用 `action:"complete"`，必须带 result（做了什么、结果如何），并尽量带 keanNote（过程、验证、遗留）。别只口头说完成而不写任务栏。',
+  '5. 卡住或需求不清时调用 `action:"question"`，用 keanNote 写清卡点和要问用户什么；它会归入「任务有疑问」，不能归为已完成，有疑问时不要写已完成。',
+  '6. 用户临时加要求或方向变了：用 `action:"update"` 改 title/content/weight 等；新任务另 add。收到任务栏提醒时，先 list 查看对应任务再继续，不要重复新建。',
+  '7. 负责会话已指向别的会话时不要擅自改派；要改派先问用户。不要虚构没做过的进展或结果，工具失败时如实说明。',
+].join('\n')
+
+const TASKBOARD_TOOL_OUTPUT = {
+  schema: { type: 'object', properties: {}, additionalProperties: true },
+  render: (_args, value) => [{
+    type: 'text',
+    text: typeof value === 'string' ? value : JSON.stringify(value, null, 2),
+  }],
+}
+
+const TASKBOARD_TOOL_SPEC = {
+  name: TASKBOARD_TOOL_NAME,
+  description: '维护「可安的今日任务栏」：list 看任务；add 接到任务先登记（负责会话默认=当前会话）；start 开始做→任务进行中；update 改进度/内容/结果等；complete 完成→已完成（要填 result）；question 卡住或要问用户→任务有疑问（keanNote 写清问题）。这是持久化到任务栏的唯一入口。',
+  parameters: {
+    type: 'object',
+    properties: {
+      action: {
+        type: 'string', enum: ['list', 'add', 'start', 'update', 'complete', 'question'],
+        description: 'list 查看；add 接到任务先建；start 开始做；update 改字段；complete 完成并写结果；question 有卡点放疑问并写清问题',
+      },
+      id: { type: 'string', description: '任务 id（add/list 会返回）。add 以外的更新优先用它定位任务' },
+      index: { type: 'integer', description: '任务当天的编号；没有 id 时用它定位' },
+      date: { type: 'string', description: '日期 YYYY-MM-DD；省略=任务栏当前选中的日期' },
+      title: { type: 'string', description: '任务标题（add 必填）' },
+      content: { type: 'string', description: '任务内容：交付物、约束、验收标准' },
+      time: { type: 'string', description: '提醒时间 HH:mm；add 不填默认一小时后' },
+      weight: {
+        type: 'integer',
+        description: '权重：1 简单做完就行，2 需要认真做完，3 需要持续跟进，4 优先级较高，5 最高优先级',
+      },
+      status: { type: 'string', enum: ['open', 'doing', 'done', 'question'], description: 'update 时可改状态；一般流程用 start / complete / question 更清楚' },
+      progress: { type: 'integer', description: '进度百分比 0–100' },
+      result: { type: 'string', description: '结果：做了什么、结果如何。complete 必填' },
+      keanNote: { type: 'string', description: '可安备注：过程、验证、卡点、结论；question 必填' },
+      userNote: { type: 'string', description: '用户备注：只记用户本人提出的要求或偏好' },
+      report: { type: 'string', description: '完成报告正文；省略时如果开启“完成时自动生成报告”会自动生成' },
+      responsibleSessionId: { type: 'string', description: '负责会话 id；空字符串=不指派；add 时省略=绑定当前会话' },
+      responsibleSession: { type: 'string', description: '负责会话标题（一般不用传；传 responsibleSessionId 会自动取标题）' },
+      displayWindow: { type: 'string', description: '在哪个窗口显示，默认“主窗口”' },
+    },
+    required: ['action'],
+    additionalProperties: false,
+  },
+  output: TASKBOARD_TOOL_OUTPUT,
+  timeoutMs: 20000,
+  async execute(args, exec) {
+    return executeTaskboardTool(args, exec)
+  },
+}
+
+function taskboardLocalDate(date = new Date()) {
+  const pad = (value) => String(value).padStart(2, '0')
+  return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate())
+}
+
+function taskboardLocalClock(date = new Date()) {
+  const pad = (value) => String(value).padStart(2, '0')
+  return pad(date.getHours()) + ':' + pad(date.getMinutes())
+}
+
+function taskboardDefaultTime(now = Date.now()) {
+  const date = new Date(now + 60 * 60 * 1000)
+  return taskboardLocalClock(date)
+}
+
+function taskboardReportStamp(ms) {
+  const date = new Date(ms || Date.now())
+  const pad = (value) => String(value).padStart(2, '0')
+  return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) +
+    ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes())
+}
+
+function taskboardWeightLabel(weight) {
+  const number = Math.min(WEIGHT_MAX, Math.max(WEIGHT_MIN, Math.round(Number(weight) || 1)))
+  return TASKBOARD_WEIGHT_LABEL[number]
+}
+
+function composeTaskboardReport(task, dateKey, now = Date.now()) {
+  const source = task && typeof task === 'object' ? task : {}
+  const title = String(source.title || '').trim() || '未命名任务'
+  const index = source.index === undefined || source.index === null || source.index === '' ? '' : ' #' + source.index
+  const trim = (value, max) => String(value || '').trim().slice(0, max)
+  const progress = Math.max(0, Math.min(100, Math.round(Number(source.progress) || 0)))
+  const lines = [
+    '# 完成报告' + index + ' · ' + title,
+    '',
+    '- 日期：' + (dateKey || '') + (source.time ? ' ' + source.time : ''),
+    '- 权重：' + taskboardWeightLabel(source.weight),
+    '- 进度：' + progress + '%',
+    '- 结果：' + (trim(source.result, 4000) || '（还没有填写结果）'),
+  ]
+  const content = trim(source.content, 3000)
+  if (content) lines.push('', '## 任务内容', content)
+  const keanNote = trim(source.keanNote, 4000)
+  if (keanNote) lines.push('', '## 可安备注', keanNote)
+  const userNote = trim(source.userNote, 4000)
+  if (userNote) lines.push('', '## 用户备注', userNote)
+  lines.push('', '---', '生成时间：' + taskboardReportStamp(now))
+  return lines.join('\n')
+}
+
+function normalizeTaskboardStatus(value) {
+  const key = String(value === undefined || value === null ? '' : value).trim()
+  if (STATUSES.has(key)) return key
+  const aliases = {
+    '已完成': 'done', '未完成': 'open', '任务进行中': 'doing', '进行中': 'doing', '任务有疑问': 'question', '有疑问': 'question', '疑问': 'question',
+  }
+  return aliases[key] || ''
+}
+
+function clampTaskboardProgress(value, fallback = 0) {
+  const number = Number(value)
+  return Number.isFinite(number) ? Math.min(100, Math.max(0, Math.round(number))) : fallback
+}
+
+function clampTaskboardWeight(value, fallback = 1) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return fallback
+  return Math.min(WEIGHT_MAX, Math.max(WEIGHT_MIN, Math.round(number)))
+}
+
+function nextTaskboardIndex(tasks) {
+  const used = new Set((Array.isArray(tasks) ? tasks : []).map((task) => Number(task && task.index)).filter((n) => Number.isInteger(n) && n > 0))
+  for (let n = 1; n <= 9999; n += 1) if (!used.has(n)) return n
+  throw new Error('任务编号满了，请先删掉一些旧任务')
+}
+
+function taskboardDateFor(planner, value) {
+  const key = typeof value === 'string' ? value.trim() : ''
+  if (key && !validDateKey(key)) throw new Error('date 必须是 YYYY-MM-DD')
+  return key || planner.activeDate
+}
+
+function taskboardTaskView(task) {
+  return {
+    id: task.id,
+    index: task.index,
+    time: task.time,
+    title: task.title,
+    content: task.content,
+    status: task.status,
+    statusLabel: TASKBOARD_STATUS_LABEL[task.status] || task.status,
+    progress: task.progress,
+    weight: task.weight,
+    weightLabel: taskboardWeightLabel(task.weight),
+    result: task.result,
+    keanNote: task.keanNote,
+    userNote: task.userNote,
+    report: task.report,
+    reportAt: task.reportAt,
+    doingSince: task.doingSince,
+    responsibleSession: task.responsibleSession || '',
+    responsibleSessionId: task.responsibleSessionId || '',
+    displayWindow: task.displayWindow,
+  }
+}
+
+function taskboardSummary(planner, dateKey) {
+  const board = planner.days[dateKey] || { day: { actual: '', spent: '' }, tasks: [] }
+  const tasks = [...board.tasks].sort((a, b) => a.index - b.index)
+  const counts = { done: 0, open: 0, doing: 0, question: 0 }
+  for (const task of tasks) counts[task.status] = (counts[task.status] || 0) + 1
+  return {
+    ok: true,
+    date: dateKey,
+    activeDate: planner.activeDate,
+    days: Object.keys(planner.days).sort(),
+    counts,
+    actual: board.day.actual,
+    spent: board.day.spent,
+    tasks: tasks.map(taskboardTaskView),
+  }
+}
+
+function findTaskboardTask(planner, args) {
+  const explicitDate = typeof args.date === 'string' && args.date.trim() ? taskboardDateFor(planner, args.date) : ''
+  const id = args.id === undefined || args.id === null ? '' : String(args.id).trim()
+  if (id) {
+    const keys = explicitDate ? [explicitDate] : [planner.activeDate, ...Object.keys(planner.days).filter((key) => key !== planner.activeDate)]
+    for (const key of keys) {
+      const task = planner.days[key] && planner.days[key].tasks.find((item) => item.id === id)
+      if (task) return { dateKey: key, task }
+    }
+    throw new Error('找不到 id=' + id + ' 的任务；先调用 list 看看任务 id')
+  }
+  const index = Number(args.index)
+  const dateKey = explicitDate || planner.activeDate
+  if (!Number.isInteger(index) || index < 1) throw new Error('需要用 id 或 index 指定任务；不知道就先调用 list')
+  const task = planner.days[dateKey] && planner.days[dateKey].tasks.find((item) => item.index === index)
+  if (!task) throw new Error('在 ' + dateKey + ' 找不到编号 #' + index + ' 的任务；先调用 list 看看')
+  return { dateKey, task }
+}
+
+function taskboardCallerSessionId(exec) {
+  const candidates = [
+    exec && exec.agent && exec.agent.id,
+    exec && exec.agent && exec.agent.sessionId,
+    exec && exec.session && exec.session.id,
+    exec && exec.sessionId,
+    exec && exec.agentId,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim()
+  }
+  return ''
+}
+
+async function taskboardSessions() {
+  try {
+    const result = await listSessionsForBoard()
+    return Array.isArray(result.sessions) ? result.sessions : []
+  } catch {
+    return []
+  }
+}
+
+async function taskboardSessionPatch(args, sessions) {
+  if (Object.prototype.hasOwnProperty.call(args, 'responsibleSessionId')) {
+    const id = typeof args.responsibleSessionId === 'string' ? args.responsibleSessionId.trim() : ''
+    if (!id) return { responsibleSession: '', responsibleSessionId: '' }
+    const found = sessions.find((session) => session.id === id)
+    if (found) return { responsibleSession: found.title, responsibleSessionId: found.id }
+    const suppliedTitle = typeof args.responsibleSession === 'string' ? args.responsibleSession.trim().slice(0, 120) : ''
+    if (sessions.length && !suppliedTitle) throw new Error('找不到负责会话 id=' + id + '；先看 list 里的 responsibleSessionId，或省略让它绑定当前会话')
+    return { responsibleSession: suppliedTitle || '当前会话', responsibleSessionId: id.slice(0, 200) }
+  }
+  if (Object.prototype.hasOwnProperty.call(args, 'responsibleSession')) {
+    const title = typeof args.responsibleSession === 'string' ? args.responsibleSession.trim() : ''
+    if (!title || title === '当前会话' || title === '未指定' || title === '未指定（只在任务栏提醒）') {
+      return { responsibleSession: '', responsibleSessionId: '' }
+    }
+    const found = sessions.find((session) => session.title === title)
+    if (found) return { responsibleSession: found.title, responsibleSessionId: found.id }
+    return { responsibleSession: title.slice(0, 120), responsibleSessionId: '' }
+  }
+  return null
+}
+
+function defaultTaskboardSession(exec, sessions) {
+  const callerId = taskboardCallerSessionId(exec)
+  if (!callerId) return { responsibleSession: '', responsibleSessionId: '' }
+  const found = sessions.find((session) => session.id === callerId)
+  return { responsibleSession: found ? found.title : '当前会话', responsibleSessionId: callerId }
+}
+
+function applyTaskboardPatch(task, patch, dateKey, settings, now) {
+  const previousStatus = task.status
+  const next = { ...task }
+  for (const key of ['title', 'content', 'time', 'result', 'keanNote', 'userNote', 'displayWindow']) {
+    if (patch[key] !== undefined) next[key] = String(patch[key]).trim().slice(0, key === 'time' ? 16 : 8000)
+  }
+  if (patch.responsibleSession !== undefined) next.responsibleSession = String(patch.responsibleSession).trim().slice(0, 120)
+  if (patch.responsibleSessionId !== undefined) next.responsibleSessionId = String(patch.responsibleSessionId).trim().slice(0, 200)
+  if (patch.weight !== undefined) next.weight = clampTaskboardWeight(patch.weight, next.weight)
+  if (patch.progress !== undefined) next.progress = clampTaskboardProgress(patch.progress, next.progress)
+  if (patch.status !== undefined) {
+    const status = normalizeTaskboardStatus(patch.status)
+    if (!status) throw new Error('status 只能是 open、doing、done、question')
+    next.status = status
+    if (status === 'doing') {
+      if (previousStatus !== 'doing' || !Number.isFinite(Number(next.doingSince)) || Number(next.doingSince) <= 0) next.doingSince = now
+    } else {
+      next.doingSince = null
+    }
+    if (status === 'done' && previousStatus !== 'done' && patch.progress === undefined) next.progress = 100
+  }
+  if (patch.report !== undefined) {
+    next.report = String(patch.report).slice(0, 20000)
+    next.reportAt = next.report.trim() ? now : null
+  }
+  if (next.status === 'done' && previousStatus !== 'done' && patch.report === undefined && settings && settings.autoReport) {
+    next.report = composeTaskboardReport(next, dateKey, now)
+    next.reportAt = now
+  }
+  return next
+}
+
+/**
+ * Exported so the behaviour can be tested without registering a live tool.
+ * `exec.agent.id` is the calling session, used as the default responsible
+ * session for newly created tasks.
+ */
+export async function executeTaskboardTool(input, exec) {
+  const args = input && typeof input === 'object' ? input : {}
+  const action = String(args.action || '').trim()
+  const allowed = new Set(['list', 'add', 'start', 'update', 'complete', 'question'])
+  if (!allowed.has(action)) throw new Error('action 只能是 list、add、start、update、complete、question')
+  const now = Date.now()
+  const planner = sanitizePlanner(loadPlanner())
+  if (action === 'list') {
+    return taskboardSummary(planner, taskboardDateFor(planner, args.date))
+  }
+  const sessions = await taskboardSessions()
+  const settings = loadSettings()
+
+  if (action === 'add') {
+    const dateKey = taskboardDateFor(planner, args.date)
+    const title = typeof args.title === 'string' ? args.title.trim().slice(0, 300) : ''
+    if (!title) throw new Error('add 需要 title：先写清要给用户完成什么')
+    if (!planner.days[dateKey]) {
+      planner.days[dateKey] = sanitizeBoard({ date: dateKey, day: {}, tasks: [] }, dateKey)
+    }
+    const board = planner.days[dateKey]
+    const status = args.status === undefined ? 'open' : normalizeTaskboardStatus(args.status)
+    if (!status) throw new Error('status 只能是 open、doing、done、question')
+    const task = {
+      id: randomUUID(),
+      index: nextTaskboardIndex(board.tasks),
+      time: typeof args.time === 'string' && args.time.trim() ? args.time.trim().slice(0, 16) : taskboardDefaultTime(now),
+      title,
+      content: typeof args.content === 'string' ? args.content.trim().slice(0, 8000) : '',
+      status,
+      doingSince: status === 'doing' ? now : null,
+      progress: args.progress === undefined ? (status === 'done' ? 100 : 0) : clampTaskboardProgress(args.progress),
+      weight: clampTaskboardWeight(args.weight, 1),
+      report: typeof args.report === 'string' ? args.report.slice(0, 20000) : '',
+      reportAt: null,
+      result: typeof args.result === 'string' ? args.result.trim().slice(0, 8000) : '',
+      userNote: typeof args.userNote === 'string' ? args.userNote.trim().slice(0, 8000) : '',
+      keanNote: typeof args.keanNote === 'string' ? args.keanNote.trim().slice(0, 8000) : '',
+      displayWindow: typeof args.displayWindow === 'string' && args.displayWindow.trim() ? args.displayWindow.trim().slice(0, 80) : '主窗口',
+      responsibleSession: '',
+      responsibleSessionId: '',
+    }
+    if (status === 'done' && !task.result) throw new Error('创建时如果要直接归已完成，需要 result 写清结果')
+    if (status === 'question' && !task.keanNote) throw new Error('创建时如果要直接归任务有疑问，需要用 keanNote 写清卡点')
+    const addArgs = { ...args }
+    if (!Object.prototype.hasOwnProperty.call(addArgs, 'responsibleSessionId') && typeof addArgs.responsibleSession === 'string'
+      && ['当前会话', '未指定', '未指定（只在任务栏提醒）'].includes(addArgs.responsibleSession.trim())) {
+      delete addArgs.responsibleSession
+    }
+    const sessionChoice = (await taskboardSessionPatch(addArgs, sessions)) || defaultTaskboardSession(exec, sessions)
+    Object.assign(task, sessionChoice)
+    if (task.report.trim()) task.reportAt = now
+    if (task.status === 'done' && settings.autoReport && !task.report.trim()) {
+      task.report = composeTaskboardReport(task, dateKey, now)
+      task.reportAt = now
+    }
+    board.tasks.push(task)
+    const saved = sanitizePlanner(planner)
+    savePlanner(saved)
+    try { ensureUsageBaselines(saved) } catch {}
+    const stored = saved.days[dateKey].tasks.find((item) => item.id === task.id) || task
+    const summary = taskboardSummary(saved, dateKey)
+    return {
+      ok: true,
+      message: '已记入今日任务栏 #' + stored.index + '：' + stored.title + '（' + TASKBOARD_STATUS_LABEL[stored.status] + '）',
+      date: dateKey,
+      task: taskboardTaskView(stored),
+      counts: summary.counts,
+    }
+  }
+
+  const found = findTaskboardTask(planner, args)
+  const { dateKey } = found
+  const current = found.task
+  const patch = {}
+  for (const key of ['title', 'content', 'time', 'result', 'keanNote', 'userNote', 'report', 'displayWindow']) {
+    if (Object.prototype.hasOwnProperty.call(args, key) && args[key] !== undefined) patch[key] = args[key]
+  }
+  if (args.weight !== undefined) patch.weight = args.weight
+  if (args.progress !== undefined) patch.progress = args.progress
+  if (args.status !== undefined && action === 'update') patch.status = args.status
+  const sessionChoice = await taskboardSessionPatch(args, sessions)
+  if (sessionChoice) Object.assign(patch, sessionChoice)
+
+  if (action === 'start') patch.status = 'doing'
+  if (action === 'complete') {
+    patch.status = 'done'
+    if (!String(args.result || '').trim()) throw new Error('complete 必须带 result：写清做了什么、结果如何')
+    if (args.progress === undefined && current.progress < 100) patch.progress = 100
+    if (args.report === undefined && current.report && current.status !== 'done') patch.report = ''
+  }
+  if (action === 'question') {
+    patch.status = 'question'
+    if (!String(args.keanNote || '').trim()) throw new Error('question 必须带 keanNote：写清为什么有疑问、卡在哪、要问用户什么')
+    if (patch.progress === undefined) {
+      const currentProgress = Number(current.progress) || 0
+      if (currentProgress >= 100) patch.progress = 0
+    }
+  }
+  const next = applyTaskboardPatch(current, patch, dateKey, settings, now)
+  if (!String(next.title || '').trim()) throw new Error('任务标题不能为空')
+  if (next.status === 'done' && current.status !== 'done' && !String(next.result || '').trim()) {
+    throw new Error('改为「已完成」需要 result：写清做了什么、结果如何')
+  }
+  if (next.status === 'question' && current.status !== 'question' && !String(next.keanNote || '').trim()) {
+    throw new Error('改为「任务有疑问」需要 keanNote：写清卡在哪、要问用户什么')
+  }
+  const index = planner.days[dateKey].tasks.indexOf(current)
+  if (index < 0) throw new Error('任务状态已经变化，请先 list 再重试')
+  planner.days[dateKey].tasks[index] = next
+  const saved = sanitizePlanner(planner)
+  savePlanner(saved)
+  if (next.status === 'doing' || current.status !== next.status) {
+    try { ensureUsageBaselines(saved) } catch {}
+  }
+  const stored = saved.days[dateKey].tasks[index]
+  const summary = taskboardSummary(saved, dateKey)
+  const labels = {
+    start: '已开始', update: '已更新', complete: '已完成', question: '已归入「任务有疑问」',
+  }
+  let message = labels[action] + ' #' + stored.index + '：' + stored.title + '（' + TASKBOARD_STATUS_LABEL[stored.status] + '，' + stored.progress + '%）'
+  if (action === 'complete' && stored.reportAt) message += '；完成报告已生成'
+  return {
+    ok: true,
+    message,
+    date: dateKey,
+    task: taskboardTaskView(stored),
+    counts: summary.counts,
+  }
+}
+
 export function apply(ctx) {
   ctx.effect(() => {
     serviceCtx = ctx
@@ -1428,4 +1873,19 @@ export function apply(ctx) {
       if (serviceCtx === ctx) serviceCtx = null
     }
   }, `${name}:http`)
+  ctx.inject(['tools'], (toolCtx) => {
+    // Keep the registration in the injected scope, exactly like other tool
+    // plugins: the registry owns the effect and removes it when the scope ends.
+    toolCtx.tools.register(TASKBOARD_TOOL_SPEC)
+  })
+  ctx.inject(['systemPrompt'], (promptCtx) => {
+    promptCtx.effect(() => {
+      const dispose = promptCtx.systemPrompt.section({
+        name: 'today-taskboard:workflow',
+        order: 620,
+        text: TASKBOARD_WORKFLOW_PROMPT,
+      })
+      return () => { if (typeof dispose === 'function') dispose() }
+    }, `${name}:workflow-prompt`)
+  })
 }
