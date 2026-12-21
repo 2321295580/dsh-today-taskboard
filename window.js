@@ -27,6 +27,117 @@
     const found = WEIGHTS.find((item) => item.value === weightOf({ weight: value }))
     return found ? found.label : WEIGHTS[0].label
   }
+    const QUICK_TEMPLATES = [
+      { key: 'report', label: '写周报', text: '明天 10:00 写周报 权重3' },
+      { key: 'meeting', label: '开会', text: '明天 14:00 开会 权重3' },
+      { key: 'follow', label: '跟进事项', text: '明天 09:30 跟进事项 权重3' },
+      { key: 'review', label: '每日复盘', text: '每天 21:00 每日复盘 权重2' },
+      { key: 'buy', label: '采购', text: '今天 18:00 采购日用品 权重1' },
+    ]
+    function tbkQuickPad(value) { return String(value).padStart(2, '0') }
+    function tbkQuickDateKey(date) {
+      return date.getFullYear() + '-' + tbkQuickPad(date.getMonth() + 1) + '-' + tbkQuickPad(date.getDate())
+    }
+    function tbkQuickDate(key) {
+      const p = String(key || '').split('-').map(Number)
+      return new Date(p[0] || 1970, (p[1] || 1) - 1, p[2] || 1)
+    }
+    function tbkQuickShift(key, delta) {
+      const d = tbkQuickDate(key)
+      d.setDate(d.getDate() + delta)
+      return tbkQuickDateKey(d)
+    }
+    function tbkRepeatLabel(task) {
+      if (!task || !task.repeat) return '不重复'
+      if (task.repeat === 'daily') return '每天'
+      const days = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+      return '每周' + (Number.isInteger(task.repeatWeekday) ? days[task.repeatWeekday].replace('周', '') : '')
+    }
+    function tbkNextRepeatKey(dateKey, task) {
+      if (!task || !task.repeat) return ''
+      if (task.repeat === 'daily') return tbkQuickShift(dateKey, 1)
+      if (task.repeat === 'weekly') {
+        const current = tbkQuickDate(dateKey).getDay()
+        const target = Number.isInteger(task.repeatWeekday) ? task.repeatWeekday : current
+        let diff = (target - current + 7) % 7
+        if (diff === 0) diff = 7
+        return tbkQuickShift(dateKey, diff)
+      }
+      return ''
+    }
+    // Small Chinese quick-capture parser. It only fills fields the user
+    // explicitly typed; the preview is always shown before anything is saved.
+    function tbkParseQuick(raw, defaultDate) {
+      const original = String(raw || '').trim()
+      if (!original) return { ok: false, error: '先写下要做的事，比如「明天 10:00 写周报 权重3」' }
+      let s = ' ' + original.replace(/\s+/g, ' ') + ' '
+      const now = new Date()
+      const today = tbkQuickDateKey(now)
+      let dateKey = validKey(defaultDate) ? defaultDate : today
+      let dateLabel = ''
+      let explicitDate = false
+      let time = ''
+      let weight = 1
+      let repeat = ''
+      let repeatWeekday = null
+      const cut = (match) => { s = s.slice(0, match.index) + ' ' + s.slice(match.index + match[0].length) }
+      let m
+      const weekIndex = (ch) => ({ '日': 0, '天': 0, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6 })[ch]
+      // Repeat phrases first, so "每周一" is not mistaken for a one-off "周一".
+      if ((m = /每(?:天|日)/.exec(s))) { repeat = 'daily'; dateLabel = '每天'; cut(m); s = s.replace(/重复$/, ' ') }
+      else if ((m = /每(?:周|星期)([一二三四五六日天])?/.exec(s))) {
+        repeat = 'weekly'
+        if (m[1]) { repeatWeekday = weekIndex(m[1]); dateLabel = '每' + (m[1] === '天' ? '周日' : '周' + m[1]) }
+        else dateLabel = '每周'
+        cut(m)
+      }
+      // Date: ISO, M月D日, relative words, then weekday names.
+      if ((m = /(\d{4})[-/](\d{1,2})[-/](\d{1,2})/.exec(s))) {
+        const yy = Number(m[1]); const mm = Number(m[2]); const dd = Number(m[3])
+        const test = new Date(yy, mm - 1, dd)
+        if (test.getFullYear() === yy && test.getMonth() === mm - 1 && test.getDate() === dd) {
+          dateKey = yy + '-' + tbkQuickPad(mm) + '-' + tbkQuickPad(dd); explicitDate = true; cut(m)
+        }
+      } else if ((m = /(\d{1,2})月(\d{1,2})[日号]?/.exec(s))) {
+        let yy = now.getFullYear(); const mm = Number(m[1]); const dd = Number(m[2])
+        let test = new Date(yy, mm - 1, dd)
+        if (test.getMonth() !== mm - 1 || test.getDate() !== dd) return { ok: false, error: '日期看起来不对，检查一下月份和日期。' }
+        if (tbkQuickDateKey(test) < today) { yy += 1; test = new Date(yy, mm - 1, dd) }
+        dateKey = tbkQuickDateKey(test); explicitDate = true; cut(m)
+      } else if (/大后天/.test(s)) { dateKey = tbkQuickShift(today, 3); explicitDate = true; s = s.replace('大后天', ' ') }
+      else if (/后天/.test(s)) { dateKey = tbkQuickShift(today, 2); explicitDate = true; s = s.replace('后天', ' ') }
+      else if (/明天|明日|明早|明晚/.test(s)) { dateKey = tbkQuickShift(today, 1); explicitDate = true; s = s.replace(/明天|明日|明早|明晚/, ' ') }
+      else if (/今天|今日|今晚|今早/.test(s)) { dateKey = today; explicitDate = true; s = s.replace(/今天|今日|今晚|今早/, ' ') }
+      else if ((m = /(下)?(?:周|星期)([一二三四五六日天])/.exec(s))) {
+        const target = weekIndex(m[2]); const cur = tbkQuickDate(today).getDay()
+        let diff = (target - cur + 7) % 7
+        if (m[1]) diff += 7
+        dateKey = tbkQuickShift(today, diff); explicitDate = true; cut(m)
+      }
+      // Time: HH:mm / H点 / H点半 / 下午3点.
+      if ((m = /(凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|今晚)?\s*(\d{1,2})\s*(?:[:：]|点|时)\s*(\d{1,2})?\s*分?/.exec(s))) {
+        let hh = Number(m[2]); let mm = m[3] ? Number(m[3]) : 0
+        const period = m[1] || ''
+        if (/下午|傍晚|晚上|今晚/.test(period) && hh < 12) hh += 12
+        if (period === '中午' && hh < 11) hh += 12
+        if (/凌晨|清晨|早上|上午/.test(period) && hh === 12) hh = 0
+        if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return { ok: false, error: '时间看起来不对，比如可以写 09:30 或 下午 3 点。' }
+        time = tbkQuickPad(hh) + ':' + tbkQuickPad(mm); cut(m)
+      }
+      // Weight: explicit "权重 4" or "4级".
+      if ((m = /(?:权重|重要度|优先级)\s*[:：]?\s*([1-5])/.exec(s))) { weight = Number(m[1]); cut(m) }
+      else if ((m = /([1-5])\s*级/.exec(s))) { weight = Number(m[1]); cut(m) }
+      if (/最高优先级/.test(s)) { weight = 5; s = s.replace(/最高优先级/, ' ') }
+      let title = s.replace(/[，,。；;：:、]+/g, ' ').replace(/\s+/g, ' ').trim()
+      title = title.replace(/^(?:记一下|记下|添加任务|新增任务|待办)\s*/i, '').trim()
+      if (!title) return { ok: false, error: '还没认出任务名，写清要做什么，比如「明天 10:00 写周报 权重3」。' }
+      if (repeat === 'weekly' && repeatWeekday !== null && !explicitDate) {
+        const cur = tbkQuickDate(today).getDay()
+        dateKey = tbkQuickShift(today, (repeatWeekday - cur + 7) % 7)
+      }
+      if (!time) time = tbkQuickPad(now.getHours()) + ':' + tbkQuickPad(now.getMinutes())
+      return { ok: true, title: title.slice(0, 300), content: original.slice(0, 8000), time, weight, repeat, repeatWeekday: repeat === 'weekly' ? repeatWeekday : null, dateKey, dateLabel }
+    }
   function reportStamp(ms) {
     const date = new Date(ms || Date.now())
     return date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate()) +
@@ -80,8 +191,36 @@
     ]
     if (Number(t.cacheWriteTokens) > 0) parts.push('缓存写入 ' + formatTokens(t.cacheWriteTokens) + ' tok')
     parts.push('合计 ' + formatTokens(t.total) + ' tok')
+    if (info && Array.isArray(info.models) && info.models.length) {
+      parts.push('按模型：' + info.models.map((item) => (item.model || '未知') + ' ' + formatTokens(item.tokens && item.tokens.total) + ' tok').join(' / '))
+    }
     return parts.join(' · ') + (info && info.model ? ' · ' + info.model : '') +
       ' · 按 DeepSeek 官方价估算（人民币），不是账单金额'
+  }
+  function usageModelsNode(infos) {
+    const map = new Map()
+    for (const info of (infos || []).filter(Boolean)) {
+      const rows = Array.isArray(info.models) && info.models.length
+        ? info.models
+        : (info.model ? [{ model: info.model, tokens: info.tokens, costCny: info.costCny }] : [])
+      for (const row of rows) {
+        const name = row.model || '未知模型'
+        const cur = map.get(name) || { name, total: 0, cost: 0, unknown: false, seen: new Set() }
+        cur.total += Math.max(0, Number(row.tokens && row.tokens.total) || 0)
+        if (row.costCny === null || row.costCny === undefined) cur.unknown = true
+        else cur.cost += Number(row.costCny) || 0
+        map.set(name, cur)
+      }
+    }
+    if (!map.size) return null
+    const wrap = h('div', { class: 'usage-models' })
+    for (const item of map.values()) {
+      wrap.append(h('div', { class: 'usage-model-row' },
+        h('span', { class: 'usage-model-name' }, item.name),
+        h('span', { class: 'usage-model-value' }, formatTokens(item.total) + ' tok · ' +
+          (item.unknown ? '部分模型暂无价目' : '约 ' + formatCny(item.cost) + ' 人民币'))))
+    }
+    return wrap
   }
 
   const state = {
@@ -89,6 +228,13 @@
     activeDate: '',
     tab: 'open',
     filter: ALL,
+    query: '',
+    weightFilter: 0,
+    sessionFilter: '',
+    quickOpen: false,
+    quickText: '',
+    quickError: '',
+    completedExpanded: false,
     calendarOpen: false,
     calYear: 2026,
     calMonth: 12,
@@ -96,6 +242,7 @@
     openNotes: new Set(),
     revision: 0,
     savedRevision: 0,
+    baseRevision: 0,
     saveTimer: null,
     saving: false,
     savingPromise: null,
@@ -118,6 +265,9 @@
     sessionsMeta: { loading: true, error: '', archivedHidden: 0 },
     sessionBusy: null,
     sessionNotice: '',
+    sessionFavorites: [],
+    sessionRecents: [],
+    sessionSearch: {},
     remindingId: null,
     usage: {},
     dayOpen: false,
@@ -324,11 +474,27 @@
     rememberSeenReminder(event.id)
     const node = $('reminderBanner')
     if (!node) return
+    const delivery = event.delivery
+    const deliveryText = delivery ? '负责会话：' + (delivery.status === 'sent' ? '已送达' :
+      delivery.status === 'failed' ? '送达失败' + (Number(delivery.attempts) < 3 ? '，自动重试中' : '') :
+      delivery.status === 'queued' ? '已排队' : delivery.status === 'local' ? '只在本机提醒' : '正在送达') +
+      (Number(delivery.attempts) > 0 ? '（第 ' + delivery.attempts + ' 次）' : '') +
+      (delivery.error ? ' · ' + delivery.error : '') : ''
+    const actions = event.taskId ? h('div', { class: 'reminder-actions' },
+      h('button', { type: 'button', class: 'snooze-btn', onClick: () => { void snoozeTask(event.taskId, 10) } }, '稍后 10 分钟'),
+      h('button', { type: 'button', class: 'snooze-btn', onClick: () => { void snoozeTask(event.taskId, 60) } }, '1 小时后'),
+      h('button', { type: 'button', class: 'snooze-btn', onClick: () => {
+        const now = new Date()
+        const morning = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 8, 0, 0, 0)
+        void snoozeTask(event.taskId, Math.max(1, Math.round((morning.getTime() - now.getTime()) / 60000)))
+      } }, '明早 8 点')) : null
     node.replaceChildren(
       h('span', { class: 'reminder-mark', 'aria-hidden': 'true' }, '⏰'),
       h('div', { class: 'reminder-body' },
-        h('div', { class: 'reminder-head' }, `${event.time || ''} · ${event.title || '任务到点了'}`),
-        h('div', { class: 'reminder-text' }, event.content || '到点了，该做这件事了')),
+        h('div', { class: 'reminder-head' }, `${event.time || ''} · ${event.title || '任务到点了'}${event.late ? ' · 迟到补发' : ''}`),
+        h('div', { class: 'reminder-text' }, event.content || '到点了，该做这件事了'),
+        deliveryText ? h('div', { class: 'reminder-delivery' }, deliveryText) : null,
+        actions),
       h('button', {
         type: 'button', class: 'reminder-close', title: '知道了，先收起', 'aria-label': '知道了，收起提醒',
         onClick: dismissReminder,
@@ -339,6 +505,22 @@
     playReminderChime()
   }
 
+  async function snoozeTask(taskId, minutes) {
+    try {
+      const response = await fetch('reminder', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'snooze', taskId, minutes: Math.max(1, Math.round(minutes)) }),
+      })
+      let data = null
+      try { data = await response.json() } catch {}
+      if (!response.ok || !data || data.ok !== true) throw new Error((data && data.error) || ('HTTP ' + response.status))
+      dismissReminder()
+      showToast('已推迟这条提醒')
+    } catch (error) {
+      showToast('稍后提醒没设成：' + shortError(error))
+    }
+  }
+
   function applyReminderPayload(reminder) {
     if (!reminder || typeof reminder !== 'object') return
     state.reminderEnabled = reminder.enabled !== false
@@ -347,15 +529,59 @@
   }
 
   function applySettingsPayload(settings) {
-    if (!settings || typeof settings !== 'object') return
+    if (!settings || typeof settings !== 'object') return false
+    const sameIds = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, index) => item === b[index])
+    let prefsChanged = false
+    if (Array.isArray(settings.sessionFavorites) && !sameIds(state.sessionFavorites, settings.sessionFavorites)) {
+      state.sessionFavorites = settings.sessionFavorites.slice()
+      prefsChanged = true
+    }
+    if (Array.isArray(settings.sessionRecents) && !sameIds(state.sessionRecents, settings.sessionRecents)) {
+      state.sessionRecents = settings.sessionRecents.slice()
+      prefsChanged = true
+    }
     if (typeof settings.autoReport === 'boolean') state.autoReport = settings.autoReport
     if (typeof settings.autoStart === 'boolean') state.autoStart = settings.autoStart
     syncSettingsPanel()
     const minutes = Number(settings.doingQuestionMinutes)
-    if (!Number.isFinite(minutes) || minutes < 1 || minutes > 1440) return
-    state.doingMinutes = Math.round(minutes)
-    const focused = document.activeElement
-    if (!focused || (focused.id !== 'tbk-doing-minutes' && focused.id !== 'settingsDoing')) state.doingDraft = String(state.doingMinutes)
+    if (Number.isFinite(minutes) && minutes >= 1 && minutes <= 1440) {
+      state.doingMinutes = Math.round(minutes)
+      const focused = document.activeElement
+      if (!focused || (focused.id !== 'tbk-doing-minutes' && focused.id !== 'settingsDoing')) state.doingDraft = String(state.doingMinutes)
+    }
+    return prefsChanged
+  }
+
+  async function persistSessionPrefs() {
+    try {
+      const response = await fetch('settings', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionFavorites: state.sessionFavorites, sessionRecents: state.sessionRecents }),
+      })
+      let data = null
+      try { data = await response.json() } catch {}
+      if (!response.ok || !data || data.ok !== true) throw new Error((data && data.error) || ('HTTP ' + response.status))
+    } catch (error) {
+      showToast('会话偏好没保存成功：' + shortError(error))
+    }
+  }
+
+  function rememberSession(id) {
+    const value = String(id || '').trim()
+    if (!value || value.startsWith('__') || value.startsWith('legacy:')) return
+    const next = [value, ...state.sessionRecents.filter((item) => item !== value)].slice(0, 12)
+    if (next.length === state.sessionRecents.length && next.every((item, index) => item === state.sessionRecents[index])) return
+    state.sessionRecents = next
+    void persistSessionPrefs()
+  }
+
+  function toggleFavoriteSession(id) {
+    const value = String(id || '').trim()
+    if (!value) return
+    state.sessionFavorites = state.sessionFavorites.includes(value)
+      ? state.sessionFavorites.filter((item) => item !== value)
+      : [value, ...state.sessionFavorites].slice(0, 80)
+    void persistSessionPrefs()
   }
 
   async function saveDoingMinutes() {
@@ -459,7 +685,7 @@
     state.saving = true
     state.saveAgain = false
     const sentRevision = state.revision
-    const payload = JSON.stringify({ planner: state.planner })
+    const payload = JSON.stringify({ planner: state.planner, baseRevision: state.baseRevision })
     state.savingPromise = (async () => {
       try {
         const response = await fetch('state', {
@@ -467,11 +693,27 @@
         })
         let data = null
         try { data = await response.json() } catch {}
+        if (response.status === 409 && data && data.code === 'conflict' && data.planner) {
+          state.planner = data.planner
+          state.revision = state.savedRevision = sentRevision
+          state.baseRevision = Number(data.planner.revision) || 0
+          state.saveAgain = false
+          applyReminderPayload(data.reminder)
+          applySettingsPayload(data.settings)
+          render(false)
+          setSaveState('saved', '已保存（另一个窗口先更新了，已刷新为对方版本）')
+          showToast('另一个窗口先更新了；桌面窗已刷新为最新版，刚才这步改动没有覆盖它。请重做这一步，或在主窗口用「合并保存」。')
+          return
+        }
         if (!response.ok || !data || data.ok !== true) {
           throw new Error((data && data.error) || ('HTTP ' + response.status))
         }
         applyReminderPayload(data.reminder)
         applySettingsPayload(data.settings)
+        if (data.planner) {
+          state.baseRevision = Number(data.planner.revision) || state.baseRevision
+          state.planner.revision = state.baseRevision
+        }
         if (state.revision === sentRevision) {
           state.savedRevision = sentRevision
           setSaveState('saved', '已保存在本机')
@@ -493,6 +735,7 @@
 
   function applyPlanner(incoming, initial) {
     state.planner = incoming
+    state.baseRevision = Number(incoming.revision) || 0
     if (initial) {
       state.activeDate = validKey(incoming.activeDate) || todayKey()
       const active = parseKey(state.activeDate)
@@ -520,7 +763,7 @@
     const incoming = data.planner
     if (!incoming.days || typeof incoming.days !== 'object') throw new Error('记录格式不对')
     applyReminderPayload(data.reminder)
-    applySettingsPayload(data.settings)
+    const prefsChanged = applySettingsPayload(data.settings)
     const beforeUsage = JSON.stringify(state.usage)
     if (data.usage && typeof data.usage === 'object') state.usage = data.usage
     const usageChanged = beforeUsage !== JSON.stringify(state.usage)
@@ -539,9 +782,9 @@
       render(false)
       if (announce) showToast('已刷新为最新记录')
     } else if (announce) {
-      if (usageChanged) render(false)
+      if (usageChanged || prefsChanged) render(false)
       showToast('已经是最新记录')
-    } else if (usageChanged) {
+    } else if (usageChanged || prefsChanged) {
       render(false)
     }
     setSaveState('saved', '已保存在本机')
@@ -596,6 +839,7 @@
       state.sessions = [created, ...state.sessions.filter((item) => item.id !== created.id)]
       task.responsibleSessionId = created.id
       task.responsibleSession = created.title
+      rememberSession(created.id)
       state.sessionBusy = null
       markDirty()
       render(false)
@@ -651,7 +895,7 @@
   }
 
   async function poll() {
-    if (document.hidden || state.fatal || !state.planner || state.saving || state.saveTimer) return
+    if (state.fatal || !state.planner || state.saving || state.saveTimer) return
     if (state.revision !== state.savedRevision) return
     try {
       const response = await fetch('state', { cache: 'no-store' })
@@ -659,7 +903,7 @@
       const data = await response.json()
       if (!data || data.ok !== true) return
       applyReminderPayload(data.reminder)
-      applySettingsPayload(data.settings)
+      const prefsChanged = applySettingsPayload(data.settings)
       if (!data.planner || state.revision !== state.savedRevision) return
       const focused = document.activeElement
       if (focused && ['INPUT', 'TEXTAREA', 'SELECT'].includes(focused.tagName)) return
@@ -668,7 +912,7 @@
       if (data.usage && typeof data.usage === 'object') state.usage = data.usage
       const usageChanged = beforeUsage !== JSON.stringify(state.usage)
       if (JSON.stringify(incoming) === JSON.stringify(state.planner)) {
-        if (usageChanged) render(false)
+        if (usageChanged || prefsChanged) render(false)
         return
       }
       applyPlanner(incoming, false)
@@ -730,6 +974,9 @@
       result: '',
       userNote: '',
       keanNote: '',
+      repeat: '',
+      repeatWeekday: null,
+      repeatFromId: '',
     }
     if (parent) {
       parent.collapsed = false
@@ -775,6 +1022,9 @@
       result: '',
       userNote: '',
       keanNote: '',
+      repeat: '',
+      repeatWeekday: null,
+      repeatFromId: '',
     }
     entry.tasks.push(task)
     state.planner.activeDate = state.activeDate
@@ -784,6 +1034,78 @@
       const input = $('task-title-' + id)
       if (input) { input.scrollIntoView({ block: 'center' }); input.focus() }
     })
+  }
+
+  function newWindowTaskId() {
+    return (window.crypto && typeof window.crypto.randomUUID === 'function')
+      ? window.crypto.randomUUID()
+      : 'task-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+  }
+
+  function createRepeatNext(task) {
+    if (!task || !task.repeat) return
+    const nextKey = tbkNextRepeatKey(state.activeDate, task)
+    if (!nextKey || nextKey === state.activeDate) return
+    const day = ensureDay(state.planner, nextKey)
+    if (day.tasks.some((item) => item.repeatFromId === task.id && item.repeat === task.repeat)) return
+    day.tasks.push({
+      id: newWindowTaskId(), index: nextTaskIndex(day.tasks), time: task.time, title: task.title, content: task.content,
+      status: 'open', doingSince: null, progress: 0, weight: weightOf(task), isBig: false, parentId: '', collapsed: false,
+      report: '', reportAt: null, displayWindow: task.displayWindow || DEFAULT_WINDOW,
+      responsibleSession: task.responsibleSession || '', responsibleSessionId: task.responsibleSessionId || '',
+      result: '', userNote: '', keanNote: '', repeat: task.repeat,
+      repeatWeekday: Number.isInteger(task.repeatWeekday) ? task.repeatWeekday : null, repeatFromId: task.id,
+    })
+  }
+
+  function copyTask(task) {
+    if (!task) return
+    const entry = currentDay()
+    const copy = {
+      ...task, id: newWindowTaskId(), index: nextTaskIndex(entry.tasks),
+      title: String(task.title || '').trim() ? task.title + '（副本）' : '',
+      status: 'open', doingSince: null, progress: 0, report: '', reportAt: null, result: '', userNote: '', keanNote: '',
+      usageBaseline: null, repeatFromId: '',
+    }
+    entry.tasks.push(copy)
+    state.tab = 'open'
+    state.pendingDeleteId = null
+    state.openNotes.delete(copy.id)
+    markDirty()
+    render(false)
+    showToast('已复制为一条新的未完成任务')
+  }
+
+  function addQuickTask() {
+    const parsed = tbkParseQuick(state.quickText, state.activeDate)
+    if (!parsed.ok) { state.quickError = parsed.error; render(false); return }
+    const targetKey = parsed.dateKey
+    const day = ensureDay(state.planner, targetKey)
+    const now = new Date()
+    const task = {
+      id: newWindowTaskId(), index: nextTaskIndex(day.tasks), time: parsed.time, title: parsed.title, content: parsed.content || state.quickText,
+      status: 'open', doingSince: null, progress: 0, weight: weightOf(parsed), isBig: false, parentId: '', collapsed: false,
+      report: '', reportAt: null, displayWindow: state.filter === ALL ? DEFAULT_WINDOW : state.filter,
+      responsibleSession: '', responsibleSessionId: '', result: '', userNote: '', keanNote: '',
+      repeat: parsed.repeat || '', repeatWeekday: parsed.repeatWeekday, repeatFromId: '',
+    }
+    // tbkParseQuick returns numeric weight; keep weightOf compatible.
+    task.weight = Math.min(5, Math.max(1, Math.round(Number(parsed.weight) || 1)))
+    day.tasks.push(task)
+    state.activeDate = targetKey
+    state.planner.activeDate = targetKey
+    const target = parseKey(targetKey)
+    state.calYear = target.getFullYear()
+    state.calMonth = target.getMonth() + 1
+    state.tab = 'open'
+    state.quickOpen = false
+    state.quickText = ''
+    state.quickError = ''
+    state.pendingDeleteId = null
+    state.openNotes.clear()
+    markDirty()
+    render(true)
+    showToast('已记下：' + parsed.dateKey + ' ' + parsed.time + ' · ' + parsed.title)
   }
 
   function deleteTask(id) {
@@ -837,7 +1159,7 @@
     const allTasks = entry.tasks
     const rootTasks = allTasks.filter((task) => !task.parentId || !allTasks.some((parent) => parent.id === task.parentId))
     const counts = { done: 0, open: 0, doing: 0, question: 0 }
-    for (const task of rootTasks) {
+    for (const task of allTasks) {
       if (counts[task.status] !== undefined) counts[task.status] += 1
     }
     const selectedDate = parseKey(state.activeDate)
@@ -887,11 +1209,16 @@
           onClick: () => { if (!state.sessionsMeta.loading) void loadSessions(false, true) },
         }, state.sessionsMeta.loading ? '正在扫描会话…' : '↻ 扫描 · ' + state.sessions.length + ' 个会话' +
           (state.sessionsMeta.archivedHidden ? '（隐藏归档 ' + state.sessionsMeta.archivedHidden + '）' : '')),
+        h('button', {
+          type: 'button', class: 'pill-btn quick-toggle-btn', id: 'quickToggle',
+          onClick: () => { state.quickOpen = !state.quickOpen; state.quickError = ''; render(false) },
+        }, state.quickOpen ? '收起快速记' : '⚡ 快速记'),
         h('button', { type: 'button', class: 'pill-btn add-big-btn', id: 'addBigTaskBtn', onClick: addBigTask }, '＋ 大任务'),
         h('button', { type: 'button', class: 'primary-btn add-btn', id: 'addTaskBtn', onClick: addTask }, '＋ 新增任务')))
     stack.append(hero)
 
     if (state.calendarOpen) stack.append(buildCalendar())
+    if (state.quickOpen) stack.append(buildQuickCard())
     if (state.sessionNotice) {
       stack.append(h('div', { class: 'session-note', role: 'status' },
         h('span', null, state.sessionNotice),
@@ -966,30 +1293,144 @@
     stack.append(h('div', { class: 'filters filters--compact' },
       h('span', { class: 'filter-label' }, '显示窗口'), chipRow))
 
+    // Search and weight filters apply across the current day's tasks.
+    const weightSelect = h('select', {
+      class: 'input', id: 'weightFilter', 'aria-label': '按权重筛选',
+      onChange: (event) => { state.weightFilter = Number(event.target.value) || 0; state.pendingDeleteId = null; render(false) },
+    },
+      h('option', { value: '0' }, '权重：全部'),
+      ...[1, 2, 3, 4, 5].map((value) => h('option', { value: String(value) }, value + '级'))
+    )
+    weightSelect.value = String(state.weightFilter || 0)
+    const sessionChoices = []
+    const seenSessionIds = new Set()
+    for (const task of allTasks) {
+      if (!task.responsibleSessionId || seenSessionIds.has(task.responsibleSessionId)) continue
+      seenSessionIds.add(task.responsibleSessionId)
+      const known = state.sessions.find((item) => item.id === task.responsibleSessionId)
+      sessionChoices.push({ id: task.responsibleSessionId, label: (known && known.title) || task.responsibleSession || '已绑定会话' })
+    }
+    if (state.sessionFilter && state.sessionFilter !== '__none__' && !sessionChoices.some((item) => item.id === state.sessionFilter)) state.sessionFilter = ''
+    const sessionSelect = h('select', {
+      class: 'input', id: 'sessionFilter', 'aria-label': '按负责会话筛选',
+      onChange: (event) => { state.sessionFilter = event.target.value; state.pendingDeleteId = null; render(false) },
+    },
+      h('option', { value: '' }, '负责会话：全部'),
+      ...sessionChoices.map((item) => h('option', { value: item.id }, item.label)),
+      h('option', { value: '__none__' }, '负责会话：未指定'))
+    sessionSelect.value = state.sessionFilter || ''
+    stack.append(h('div', { class: 'filters filters--compact' },
+      h('span', { class: 'filter-label' }, '筛选与搜索'), weightSelect, sessionSelect,
+      h('input', {
+        type: 'search', class: 'input task-search', id: 'taskSearch',
+        placeholder: '搜索标题、内容、备注或索引…', 'aria-label': '搜索任务',
+        value: state.query || '',
+        onInput: (event) => {
+          const value = event.target.value
+          state.query = value
+          state.pendingDeleteId = null
+          clearTimeout(state._searchTimer)
+          state._searchTimer = setTimeout(() => {
+            state._searchTimer = 0
+            render(false)
+            requestAnimationFrame(() => {
+              const next = $('taskSearch')
+              if (!next) return
+              next.focus()
+              try { next.setSelectionRange(value.length, value.length) } catch {}
+            })
+          }, 260)
+        },
+      })))
+
     const tabMeta = TABS.find((item) => item.key === state.tab) || TABS[1]
-    const visible = rootTasks.filter((task) => task.status === state.tab &&
+    // Each task is listed in the tab of its own status. If a subtask's status
+    // differs from its big parent, show the parent as the container in that
+    // tab so finished/blocked subtasks are not hidden behind the parent's tab.
+    const hasStatusInTab = (root) => (root.status || 'open') === state.tab ||
+      allTasks.some((child) => child.parentId === root.id && (child.status || 'open') === state.tab)
+    const needle = String(state.query || '').trim().toLowerCase()
+    const weightFilter = Number(state.weightFilter) || 0
+    const sessionFilter = state.sessionFilter || ''
+    const matchesQuery = (task) => !needle || [task.title, task.content, task.result, task.userNote, task.keanNote, '#' + task.index, task.responsibleSession, weightLabel(task.weight), tbkRepeatLabel(task)].join(' ').toLowerCase().includes(needle)
+    const matchesWeight = (task) => !weightFilter || weightOf(task) === weightFilter
+    const matchesSession = (task) => !sessionFilter || (sessionFilter === '__none__' ? !task.responsibleSessionId : task.responsibleSessionId === sessionFilter)
+    const matchesAll = (task) => matchesWeight(task) && matchesSession(task) && matchesQuery(task)
+    const visible = rootTasks.filter((task) => hasStatusInTab(task) && (matchesAll(task) ||
+      allTasks.some((child) => child.parentId === task.id && matchesAll(child))) &&
       (state.filter === ALL || (task.displayWindow || DEFAULT_WINDOW) === state.filter))
     stack.append(h('div', { class: 'group-title' },
       h('span', { class: 'group-dot' }),
       h('span', { class: 'group-name', id: 'tbk-group-name' }, tabMeta.label),
-      h('span', { class: 'group-count', id: 'tbk-group-count' }, String(visible.length))))
+      h('span', { class: 'group-count', id: 'tbk-group-count' }, String(counts[state.tab] || 0))))
 
     if (state.tab === 'doing') stack.append(buildDoingSettings())
 
     if (visible.length === 0) {
       const empty = h('div', { class: 'empty' },
         h('strong', null, '这一栏现在是空的'),
-        state.tab === 'doing' ? '点上面的「新增任务」写一条进行中的事；超过设定时间会自动转入「任务有疑问」。'
+        (needle || weightFilter || sessionFilter)
+          ? '没有符合搜索或筛选条件的任务；清空搜索框或把权重、负责会话改回「全部」试试。'
+          : state.tab === 'doing' ? '点上面的「新增任务」写一条进行中的事；超过设定时间会自动转入「任务有疑问」。'
           : (state.tab === 'open' ? '点上面的「新增任务」写一条；或者切换分组看看已完成、有疑问的任务。' : '这里还没有任务；可以用上面的「新增任务」或切换其他分组。'))
       stack.append(empty)
     } else {
       const list = h('div', { class: 'tasks', id: 'tbk-group-panel', role: 'tabpanel', 'aria-labelledby': 'tbk-tab-' + state.tab })
-      for (const task of visible) list.append(buildTaskCard(task, allTasks))
+      const folded = state.tab === 'done' && !state.completedExpanded && visible.length > 3
+      for (const task of (folded ? visible.slice(0, 3) : visible)) {
+        const childFocus = (task.status || 'open') === state.tab ? null : state.tab
+        list.append(buildTaskCard(task, allTasks, childFocus))
+      }
+      if (state.tab === 'done' && visible.length > 3) {
+        list.append(h('div', { class: 'fold-bar' }, h('button', {
+          type: 'button', class: 'link-btn done-fold-btn',
+          onClick: () => { state.completedExpanded = !state.completedExpanded; render(false) },
+        }, folded ? '展开全部 ' + visible.length + ' 个已完成的大任务' : '收起较早的已完成任务')))
+      }
       stack.append(list)
     }
 
     stack.append(h('datalist', { id: 'windowOptions' }, ...windows.map((name) => h('option', { value: name }))))
     return [stack]
+  }
+
+  function buildQuickCard() {
+    const section = h('section', { class: 'quick-card', id: 'quickCard', 'aria-label': '自然语言快速记任务' })
+    section.append(h('div', { class: 'quick-head' },
+      h('strong', null, '⚡ 快速记一句'),
+      h('span', null, '日期、时间、权重、重复写在一起；确认后才添加')))
+    const chips = h('div', { class: 'template-row' })
+    const input = h('input', {
+      type: 'text', class: 'input quick-input', id: 'quickInput', value: state.quickText || '',
+      placeholder: '例如：明天 10:00 写周报 权重3 每天', 'aria-label': '自然语言快速记任务',
+    })
+    const preview = h('div', { class: 'quick-preview', id: 'quickPreview' })
+    const drawPreview = () => {
+      preview.replaceChildren()
+      if (!String(state.quickText || '').trim()) return
+      const parsed = tbkParseQuick(state.quickText, state.activeDate)
+      if (!parsed.ok) { preview.append(h('div', { class: 'quick-error', role: 'alert' }, parsed.error)); return }
+      const target = parseKey(parsed.dateKey)
+      preview.append(h('div', { class: 'quick-preview-text' },
+        '识别结果：' + parsed.dateKey + '（' + WEEKDAYS[target.getDay()] + (parsed.dateLabel ? ' · ' + parsed.dateLabel : '') + '） ' + parsed.time +
+        ' · ' + parsed.title + ' · ' + weightLabel(parsed.weight) + ' · ' + tbkRepeatLabel(parsed)))
+      preview.append(h('button', { type: 'button', class: 'primary-btn quick-confirm', id: 'quickConfirm', onClick: addQuickTask }, '确认添加'))
+      preview.append(h('button', {
+        type: 'button', class: 'link-btn',
+        onClick: () => { state.quickText = ''; state.quickError = ''; input.value = ''; drawPreview(); input.focus() },
+      }, '清空'))
+    }
+    for (const tpl of QUICK_TEMPLATES) {
+      chips.append(h('button', {
+        type: 'button', class: 'template-chip',
+        onClick: () => { state.quickText = tpl.text; state.quickError = ''; input.value = tpl.text; drawPreview(); input.focus() },
+      }, tpl.label))
+    }
+    input.addEventListener('input', () => { state.quickText = input.value; state.quickError = ''; drawPreview() })
+    input.addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); addQuickTask() } })
+    section.append(chips, input, preview)
+    drawPreview()
+    return section
   }
 
   function buildDoingSettings() {
@@ -1086,7 +1527,7 @@
     return section
   }
 
-  function buildTaskCard(task, allTasks) {
+  function buildTaskCard(task, allTasks, childFocus) {
     const all = allTasks || currentDay().tasks
     const isBig = Boolean(task.isBig && !task.parentId)
     const children = isBig ? all.filter((item) => item.parentId === task.id) : []
@@ -1130,6 +1571,7 @@
           task.reportAt = Date.now()
           task.report = composeCompletionReport(task, state.activeDate, task.reportAt)
         }
+        if (next === 'done' && previousStatus !== 'done' && task.repeat) createRepeatNext(task)
         state.pendingDeleteId = null
         state.openNotes.delete(task.id)
         markDirty()
@@ -1164,6 +1606,25 @@
       value: task.title || '', placeholder: '任务名', 'aria-label': '任务名',
       onInput: (event) => { task.title = event.target.value; markDirty() },
     }))
+    const repeatSelect = h('select', {
+      class: 'status-select repeat-select', 'data-field': 'repeat', 'aria-label': '重复：' + (task.title || '任务'),
+      onChange: (event) => {
+        const value = event.target.value
+        task.repeat = value === 'daily' || value === 'weekly' ? value : ''
+        if (value === 'weekly') task.repeatWeekday = Number.isInteger(task.repeatWeekday) ? task.repeatWeekday : parseKey(state.activeDate).getDay()
+        else task.repeatWeekday = null
+        markDirty()
+        render(false)
+      },
+    },
+      h('option', { value: '' }, '不重复'),
+      h('option', { value: 'daily' }, '每天'),
+      h('option', { value: 'weekly' }, '每周'))
+    repeatSelect.value = task.repeat === 'daily' || task.repeat === 'weekly' ? task.repeat : ''
+    card.append(h('div', { class: 'repeat-row' },
+      h('label', { class: 'repeat-label' }, h('span', null, '重复'), repeatSelect),
+      task.repeat ? h('span', { class: 'repeat-hint' }, task.repeat === 'daily' ? '每天 · 完成后自动生成下一天' : '每' + WEEKDAYS[Number.isInteger(task.repeatWeekday) ? task.repeatWeekday : parseKey(state.activeDate).getDay()] + ' · 完成后自动生成下一周') : null,
+      h('button', { type: 'button', class: 'pill-btn copy-task-btn', onClick: () => copyTask(task) }, '⧉ 复制任务')))
     if (isBig) {
       const doneChildren = children.filter((child) => child.status === 'done').length
       const avg = children.length ? Math.round(children.reduce((sum, child) => sum + Math.max(0, Math.min(100, Number(child.progress) || 0)), 0) / children.length) : 0
@@ -1200,6 +1661,20 @@
     const legacyName = task.responsibleSession && task.responsibleSession !== '当前会话' ? task.responsibleSession : ''
     const boundId = task.responsibleSessionId ||
       ((state.sessions.find((item) => item.title === legacyName) || {}).id || '')
+    const sessionValue = boundId || (legacyName ? 'legacy:' + legacyName : '')
+    const sessionQuery = String(state.sessionSearch[task.id] || '')
+    const normalizedSessionQuery = sessionQuery.trim().toLowerCase()
+    const matchesSession = (item) => !normalizedSessionQuery || [item.title, item.sectionTitle, item.section]
+      .some((value) => String(value || '').toLowerCase().includes(normalizedSessionQuery))
+    const filteredSessions = state.sessions.filter(matchesSession)
+    const boundSession = boundId ? state.sessions.find((item) => item.id === boundId) : null
+    if (boundSession && !filteredSessions.some((item) => item.id === boundSession.id)) filteredSessions.unshift(boundSession)
+    const favoriteIds = new Set(Array.isArray(state.sessionFavorites) ? state.sessionFavorites : [])
+    const recentIds = new Set(Array.isArray(state.sessionRecents) ? state.sessionRecents : [])
+    const favoriteSessions = filteredSessions.filter((item) => favoriteIds.has(item.id))
+    const recentSessions = filteredSessions.filter((item) => !favoriteIds.has(item.id) && recentIds.has(item.id))
+    const otherSessions = filteredSessions.filter((item) => !favoriteIds.has(item.id) && !recentIds.has(item.id))
+    const sessionOptionLabel = (item) => (item.running ? '● 运行中 · ' : '○ ') + item.title + (item.blank ? '（空白）' : '')
     const sessionOptions = [h('option', { value: '' }, '未指定（只弹提醒，不叫会话）')]
     if (task.responsibleSessionId && !state.sessions.some((item) => item.id === task.responsibleSessionId)) {
       sessionOptions.push(h('option', { value: task.responsibleSessionId }, task.responsibleSession || task.responsibleSessionId))
@@ -1207,10 +1682,12 @@
     if (!boundId && legacyName) {
       sessionOptions.push(h('option', { value: 'legacy:' + legacyName }, legacyName + '（旧文字）'))
     }
+    if (favoriteSessions.length) sessionOptions.push(h('optgroup', { label: '★ 收藏' }, ...favoriteSessions.map((item) => h('option', { value: item.id }, sessionOptionLabel(item)))))
+    if (recentSessions.length) sessionOptions.push(h('optgroup', { label: '最近使用' }, ...recentSessions.map((item) => h('option', { value: item.id }, sessionOptionLabel(item)))))
     const groupOrder = Array.isArray(state.sessionSections) ? state.sessionSections.map((section) => section.id) : []
     const groupTitles = new Map(Array.isArray(state.sessionSections) ? state.sessionSections.map((section) => [section.id, section.title]) : [])
     const grouped = new Map()
-    for (const item of state.sessions) {
+    for (const item of otherSessions) {
       const gid = item.section || 'ungrouped'
       if (!grouped.has(gid)) grouped.set(gid, { id: gid, title: groupTitles.get(gid) || item.sectionTitle || '未分组', items: [] })
       grouped.get(gid).items.push(item)
@@ -1221,8 +1698,10 @@
     }
     for (const group of grouped.values()) orderedGroups.push(group)
     for (const group of orderedGroups) {
-      sessionOptions.push(h('optgroup', { label: group.title }, ...group.items.map((item) => h('option', { value: item.id },
-        (item.running ? '● 运行中 · ' : '○ ') + item.title + (item.blank ? '（空白）' : '')))))
+      sessionOptions.push(h('optgroup', { label: group.title }, ...group.items.map((item) => h('option', { value: item.id }, sessionOptionLabel(item)))))
+    }
+    if (normalizedSessionQuery && !filteredSessions.length && !sessionValue) {
+      sessionOptions.push(h('option', { value: '__no_match__', disabled: true }, '没有匹配的会话'))
     }
     sessionOptions.push(h('option', { value: '__new__' }, '＋ 新建一个会话…'))
     const sessionSelect = h('select', {
@@ -1245,12 +1724,40 @@
           const found = state.sessions.find((item) => item.id === value)
           task.responsibleSessionId = value
           task.responsibleSession = found ? found.title : ''
+          if (found) rememberSession(value)
         }
         markDirty()
         render(false)
       },
     }, ...sessionOptions)
-    sessionSelect.value = boundId || (legacyName ? 'legacy:' + legacyName : '')
+    sessionSelect.value = sessionValue
+    const sessionIsFavorite = Boolean(boundSession && favoriteIds.has(boundId))
+    const sessionSearchInput = h('input', {
+      type: 'search', class: 'input session-search', 'data-role': 'session-search', 'data-task': task.id,
+      value: sessionQuery, placeholder: '搜会话名或工作区…', 'aria-label': '搜索负责会话',
+      onInput: (event) => {
+        state.sessionSearch[task.id] = event.target.value
+        const caret = event.target.selectionStart
+        render(false)
+        const nextInput = Array.from(document.querySelectorAll('[data-role="session-search"]')).find((el) => el.dataset.task === task.id)
+        if (nextInput) {
+          nextInput.focus()
+          try { nextInput.setSelectionRange(caret, caret) } catch {}
+        }
+      },
+    })
+    const sessionFavButton = h('button', {
+      type: 'button', class: 'session-fav' + (sessionIsFavorite ? ' is-on' : ''), 'data-role': 'session-favorite',
+      disabled: !boundSession,
+      title: !boundSession ? '先选中一个会话再收藏' : (sessionIsFavorite ? '取消收藏这个会话' : '收藏这个会话'),
+      'aria-label': (sessionIsFavorite ? '取消收藏' : '收藏') + '负责会话' + (boundSession ? '：' + boundSession.title : ''),
+      onClick: () => {
+        if (!boundSession) return
+        toggleFavoriteSession(boundId)
+        render(false)
+      },
+    }, sessionIsFavorite ? '★' : '☆')
+    const sessionTools = h('div', { class: 'session-tools' }, sessionSearchInput, sessionFavButton)
     const weightSelect = h('select', {
       class: 'status-select weight-select', 'data-field': 'weight', 'aria-label': '权重',
       title: '权重：' + weightLabel(weight),
@@ -1265,8 +1772,8 @@
     card.append(h('div', { class: 'quick-row' },
       h('label', { class: 'field quick-weight' },
         h('span', { class: 'field-label' }, '权重'), weightSelect),
-      h('label', { class: 'field quick-session' },
-        h('span', { class: 'field-label' }, '负责会话'), sessionSelect),
+      h('div', { class: 'field quick-session' },
+        h('span', { class: 'field-label' }, '负责会话'), sessionTools, sessionSelect),
       progressText))
     const usageInfo = task.responsibleSessionId && state.usage ? state.usage[task.id] : null
     if (isBig && children.length) {
@@ -1300,6 +1807,8 @@
         else main.append(h('strong', null, '约 ' + formatCny(cost) + ' 人民币'))
         const sub = `${infos.length} 项用量相加 · ${anyActive ? '含进行中任务实时估算' : '已结算'} · 官方价估算，不是账单`
         card.append(h('div', { class: 'usage-line', title }, main, h('span', { class: 'usage-sub' }, sub)))
+        const modelRows = usageModelsNode(infos)
+        if (modelRows) card.append(modelRows)
       }
     } else if (!task.responsibleSessionId) {
       card.append(h('div', { class: 'usage-line usage-line--muted' }, '用量：绑定负责会话后，只在「任务进行中」期间统计 token 与花费'))
@@ -1317,6 +1826,8 @@
         (active ? ' · 只在任务进行中累计，点其他状态会结算冻结' : ' · 已结算冻结，再次开始会另起一段') +
         (usageInfo.at ? ' · 本次自 ' + usageClock(usageInfo.at) + ' 起' : '') + ' · 官方价估算，不是账单'
       card.append(h('div', { class: 'usage-line', title: usageTitle(usageInfo) }, main, h('span', { class: 'usage-sub' }, sub)))
+      const modelRows = usageModelsNode([usageInfo])
+      if (modelRows) card.append(modelRows)
     }
     let parentSelect = null
     if (!isBig) {
@@ -1422,9 +1933,10 @@
         }))
       card.append(reportArea)
     }
-    if (isBig && children.length && !task.collapsed) {
+    const shownChildren = childFocus ? children.filter((child) => (child.status || 'open') === childFocus) : children
+    if (isBig && children.length && !task.collapsed && shownChildren.length) {
       const subtasks = h('div', { class: 'subtasks', role: 'group', 'aria-label': (task.title || '大任务') + ' 的子任务', 'data-parent': task.id })
-      for (const child of children) subtasks.append(buildTaskCard(child, all))
+      for (const child of shownChildren) subtasks.append(buildTaskCard(child, all, childFocus))
       card.append(subtasks)
     }
     return card
@@ -1466,12 +1978,16 @@
   window.addEventListener('beforeunload', () => {
     if (!state.planner || state.revision <= state.savedRevision) return
     try {
-      navigator.sendBeacon('state', new Blob([JSON.stringify({ planner: state.planner })], { type: 'application/json' }))
+      navigator.sendBeacon('state', new Blob([JSON.stringify({ planner: state.planner, baseRevision: state.baseRevision })], { type: 'application/json' }))
     } catch {}
   })
   state.reminderSeen = loadSeenReminders()
   updateReminderToggle()
   setInterval(poll, 2800)
+  try {
+    const events = new EventSource('events')
+    events.addEventListener('board', () => { void poll() })
+  } catch {}
   setInterval(() => {
     if (document.hidden || state.fatal || !state.planner || state.sessionsMeta.loading || state.sessionBusy) return
     const focused = document.activeElement

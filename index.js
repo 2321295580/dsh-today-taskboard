@@ -8,7 +8,7 @@
  */
 import path from 'node:path'
 import os from 'node:os'
-import { mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync, existsSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync, existsSync, readdirSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
@@ -42,6 +42,7 @@ const REMINDER_WINDOW_MS = 15 * 60 * 1000
 const REMINDER_REPEAT_MS = 60 * 1000
 const REMINDER_CHECK_MS = 10 * 1000
 const REMINDER_KEEP_MS = 14 * 24 * 60 * 60 * 1000
+const REMINDER_CATCHUP_MS = 24 * 60 * 60 * 1000
 let reminderEvents = []
 let reminderTimer = null
 let autoStartTimer = null
@@ -49,6 +50,8 @@ let reminderCache = { file: '', state: null }
 let doingSettingsCache = { file: '', settings: null }
 let usageBaselineCache = { file: '', state: null }
 let serviceCtx = null
+const boardEventClients = new Set()
+let boardEventSeq = 0
 
 const USAGE_BUCKETS = ['uncachedInputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens']
 /** DeepSeek official list prices, CNY per million tokens: [valley, peak]. */
@@ -157,6 +160,10 @@ export function sanitizeBoard(input, forcedDate) {
     const rawDoingSince = Number(source.doingSince)
     const doingSince = status === 'doing' && Number.isFinite(rawDoingSince) && rawDoingSince > 0
       ? Math.round(rawDoingSince) : null
+    const repeat = source.repeat === 'daily' || source.repeat === 'weekly' ? source.repeat : ''
+    const rawRepeatWeekday = Number(source.repeatWeekday)
+    const repeatWeekday = repeat === 'weekly' && Number.isInteger(rawRepeatWeekday) && rawRepeatWeekday >= 0 && rawRepeatWeekday <= 6
+      ? rawRepeatWeekday : null
     cleanTasks.push({
       id,
       index,
@@ -178,6 +185,9 @@ export function sanitizeBoard(input, forcedDate) {
       isBig: source.isBig === true,
       parentId: text(source.parentId, 140).trim(),
       collapsed: source.collapsed === true,
+      repeat,
+      repeatWeekday,
+      repeatFromId: text(source.repeatFromId, 140).trim(),
     })
   }
   // One level only: a big task is a top-level container; a subtask has no children.
@@ -216,7 +226,7 @@ export function sanitizePlanner(input) {
   const hasDays = input.days && typeof input.days === 'object' && !Array.isArray(input.days)
   if (!hasDays) {
     const board = sanitizeBoard(input)
-    return { version: 2, activeDate: board.date, days: { [board.date]: board } }
+    return { version: 2, revision: 0, updatedAt: 0, activeDate: board.date, days: { [board.date]: board } }
   }
 
   const days = {}
@@ -236,9 +246,11 @@ export function sanitizePlanner(input) {
   if (!activeDate) activeDate = Object.keys(days)[0] || ''
   if (!activeDate || !days[activeDate]) {
     const board = sanitizeBoard(createSeedBoard())
-    return { version: 2, activeDate: board.date, days: { [board.date]: board } }
+    return { version: 2, revision: 0, updatedAt: 0, activeDate: board.date, days: { [board.date]: board } }
   }
-  return { version: 2, activeDate, days }
+  const revision = Number.isSafeInteger(input.revision) && input.revision >= 0 ? input.revision : 0
+  const updatedAt = Number.isFinite(Number(input.updatedAt)) && Number(input.updatedAt) > 0 ? Math.round(Number(input.updatedAt)) : 0
+  return { version: 2, revision, updatedAt, activeDate, days }
 }
 
 function loadPlanner() {
@@ -261,10 +273,95 @@ function savePlanner(planner) {
   try {
     writeFileSync(temporary, JSON.stringify(planner, null, 2), { encoding: 'utf8', mode: 0o600 })
     renameSync(temporary, file)
+    writeDailyBackup(planner)
   } catch (error) {
     try { unlinkSync(temporary) } catch {}
     throw error
   }
+}
+
+export function backupsDir() {
+  return path.join(path.dirname(dataFile()), 'backups')
+}
+
+function localDayKey(now = Date.now()) {
+  const d = new Date(now)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+/** One JSON snapshot per calendar day; the file always stays inside our data dir. */
+function writeDailyBackup(planner, now = Date.now()) {
+  try {
+    const dir = backupsDir()
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const file = path.join(dir, `board-${localDayKey(now)}.json`)
+    const temporary = `${file}.${process.pid}.${Date.now()}.tmp`
+    writeFileSync(temporary, JSON.stringify(planner, null, 2), { encoding: 'utf8', mode: 0o600 })
+    renameSync(temporary, file)
+    // Retain the most recent 30 daily copies.
+    for (const name of readdirSync(dir).filter((n) => /^board-\d{4}-\d{2}-\d{2}\.json$/.test(n)).sort()) {
+      if (readdirSync(dir).filter((n) => /^board-\d{4}-\d{2}-\d{2}\.json$/.test(n)).length <= 30) break
+      if (name === `board-${localDayKey(now)}.json`) continue
+      try { unlinkSync(path.join(dir, name)) } catch {}
+    }
+  } catch {}
+}
+
+function conflictError(current) {
+  return Object.assign(new Error('任务栏已在另一个窗口更新，请先合并再保存'), {
+    status: 409, code: 'conflict', planner: current,
+  })
+}
+
+/** Revision-checked commit: never silently overwrite a newer save from the other window. */
+function commitPlanner(incoming, baseRevision, options = {}) {
+  const current = options.current || (() => { try { return loadPlanner() } catch { return null } })()
+  const expected = Number.isSafeInteger(Number(baseRevision)) ? Number(baseRevision) : Number(incoming.revision) || 0
+  if (!options.force && current && expected !== (Number(current.revision) || 0)) throw conflictError(current)
+  const next = sanitizePlanner(incoming)
+  next.revision = current ? (Number(current.revision) || 0) + 1 : 1
+  next.updatedAt = Date.now()
+  savePlanner(next)
+  broadcastBoardChange(next.revision)
+  return next
+}
+
+function sendBoardEvent(res, event, payload) {
+  try {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
+    return true
+  } catch { return false }
+}
+
+function broadcastBoardChange(revision) {
+  boardEventSeq += 1
+  const payload = { revision, seq: boardEventSeq, at: Date.now() }
+  for (const client of [...boardEventClients]) {
+    if (!sendBoardEvent(client, 'board', payload)) { boardEventClients.delete(client); try { client.end() } catch {} }
+  }
+}
+
+function openBoardEvents(req, res, kind) {
+  if (req.method !== 'GET') {
+    res.setHeader('allow', 'GET')
+    res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('Method not allowed')
+    return
+  }
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    'connection': 'keep-alive',
+    'x-accel-buffering': 'no',
+  })
+  sendBoardEvent(res, 'hello', { at: Date.now(), kind })
+  boardEventClients.add(res)
+  const heartbeat = setInterval(() => { try { res.write(': ping\n\n') } catch {} }, 15000)
+  if (typeof heartbeat.unref === 'function') heartbeat.unref()
+  const cleanup = () => { clearInterval(heartbeat); boardEventClients.delete(res) }
+  req.on('close', cleanup)
+  req.on('error', cleanup)
+  res.on('close', cleanup)
 }
 
 /* ----------------------------------------------------------------------------
@@ -312,6 +409,17 @@ function roundMoney(value) {
   return Math.round((Number(value) || 0) * 1e6) / 1e6
 }
 
+function creditUsageModel(entry, modelName, delta, cost) {
+  const name = text(modelName, 80) || 'unknown'
+  if (!entry.models || typeof entry.models !== 'object' || Array.isArray(entry.models)) entry.models = {}
+  let item = entry.models[name]
+  if (!item || typeof item !== 'object') item = entry.models[name] = { totals: emptyUsageTotals(), costCny: 0, costUnknown: false }
+  item.totals = addUsageTotals(item.totals, delta)
+  if (cost === null) item.costUnknown = true
+  else item.costCny = roundMoney((Number(item.costCny) || 0) + Number(cost))
+  return item
+}
+
 /**
  * v2: each task owns its own accumulated usage.
  * entry = { sessionId, totals, costCny, costUnknown, model, startedAt, lastAt,
@@ -345,6 +453,21 @@ function normalizeUsageEntry(item) {
     startedAt,
     lastAt,
     active: null,
+    models: {},
+  }
+  if (item.models && typeof item.models === 'object' && !Array.isArray(item.models)) {
+    for (const [name, raw] of Object.entries(item.models).slice(0, 20)) {
+      const cleanName = text(name, 80)
+      if (!cleanName || !raw || typeof raw !== 'object') continue
+      entry.models[cleanName] = {
+        totals: cleanUsageTotals(raw.totals),
+        costCny: Number.isFinite(Number(raw.costCny)) && Number(raw.costCny) > 0 ? roundMoney(Number(raw.costCny)) : 0,
+        costUnknown: raw.costUnknown === true,
+      }
+    }
+  }
+  if (!Object.keys(entry.models).length) {
+    entry.models[model] = { totals: { ...entry.totals }, costCny: roundMoney(entry.costCny), costUnknown: entry.costUnknown }
   }
   if (item.active && typeof item.active === 'object') {
     const rawAt = Number(item.active.at)
@@ -512,6 +635,7 @@ export function ensureUsageBaselines(planner, now = Date.now()) {
           startedAt: Math.round(now),
           lastAt: Math.round(now),
           active: { at: Math.round(now), totals: current ? { ...current.totals } : emptyUsageTotals(), model },
+          models: {},
         }
         changed = true
       } else if (!entry.active) {
@@ -520,6 +644,21 @@ export function ensureUsageBaselines(planner, now = Date.now()) {
         entry.active = { at: Math.round(now), totals: current ? { ...current.totals } : emptyUsageTotals(), model }
         entry.model = model
         changed = true
+      } else {
+        // A mid-run model switch: bank what the old model used, then start the
+        // new model's own counter. This produces a real per-model split.
+        const current = readCached(sessionId)
+        if (current && current.model && current.model !== entry.active.model) {
+          const delta = diffUsageTotals(current.totals, entry.active.totals)
+          const segmentCost = usageCostCny(delta, entry.active.model, now)
+          creditUsageModel(entry, entry.active.model, delta, segmentCost)
+          entry.totals = addUsageTotals(entry.totals, delta)
+          if (segmentCost === null) entry.costUnknown = true
+          else entry.costCny = roundMoney((entry.costCny || 0) + segmentCost)
+          entry.model = current.model
+          entry.active = { at: Math.round(now), totals: { ...current.totals }, model: current.model }
+          changed = true
+        }
       }
     } else if (entry && entry.active) {
       const active = entry.active
@@ -527,6 +666,7 @@ export function ensureUsageBaselines(planner, now = Date.now()) {
       const delta = current ? diffUsageTotals(current.totals, active.totals) : emptyUsageTotals()
       entry.totals = addUsageTotals(entry.totals, delta)
       const segmentCost = usageCostCny(delta, active.model || entry.model, now)
+      creditUsageModel(entry, active.model || entry.model, delta, segmentCost)
       if (segmentCost === null) entry.costUnknown = true
       else entry.costCny = roundMoney((entry.costCny || 0) + segmentCost)
       entry.model = (current && current.model) || active.model || entry.model || 'deepseek-flash'
@@ -565,6 +705,10 @@ export function usageSnapshot(planner, now = Date.now()) {
     let costCny = Number(entry.costCny) || 0
     let costKnown = entry.costUnknown !== true
     let model = entry.model || 'deepseek-flash'
+    const modelMap = {}
+    for (const [name, item] of Object.entries(entry.models || {})) {
+      modelMap[name] = { totals: { ...item.totals }, costCny: Number(item.costCny) || 0, costUnknown: item.costUnknown === true }
+    }
     let at = entry.startedAt
     let updatedAt = entry.lastAt || entry.startedAt
     const active = !!entry.active
@@ -572,10 +716,15 @@ export function usageSnapshot(planner, now = Date.now()) {
       const current = readCached(sessionId)
       const delta = diffUsageTotals(current ? current.totals : emptyUsageTotals(), entry.active.totals)
       totals = addUsageTotals(totals, delta)
-      model = (current && current.model) || entry.active.model || model
-      const segmentCost = usageCostCny(delta, entry.active.model || model, now)
+      const activeModel = entry.active.model || (current && current.model) || model
+      model = activeModel
+      const segmentCost = usageCostCny(delta, activeModel, now)
       if (segmentCost === null) costKnown = false
       else costCny += segmentCost
+      if (!modelMap[activeModel]) modelMap[activeModel] = { totals: emptyUsageTotals(), costCny: 0, costUnknown: false }
+      modelMap[activeModel].totals = addUsageTotals(modelMap[activeModel].totals, delta)
+      if (segmentCost === null) modelMap[activeModel].costUnknown = true
+      else modelMap[activeModel].costCny = roundMoney(modelMap[activeModel].costCny + segmentCost)
       at = entry.active.at
       updatedAt = Math.round(now)
     }
@@ -591,6 +740,15 @@ export function usageSnapshot(planner, now = Date.now()) {
       peak: isUsagePeak(now),
       tokens: { ...totals, total },
       costCny: costKnown ? roundMoney(costCny) : null,
+      models: Object.entries(modelMap).map(([name, item]) => {
+        let count = 0
+        for (const key of USAGE_BUCKETS) count += Number(item.totals[key]) || 0
+        return {
+          model: name,
+          tokens: { ...item.totals, total: count },
+          costCny: item.costUnknown ? null : roundMoney(item.costCny),
+        }
+      }).filter((item) => item.tokens.total > 0),
     }
   }
   return result
@@ -602,7 +760,7 @@ export function reminderFile() {
 }
 
 function freshReminderState() {
-  return { version: 1, enabled: true, fired: {} }
+  return { version: 2, enabled: true, fired: {}, deliveries: {}, scheduled: [] }
 }
 
 function loadReminderState() {
@@ -624,10 +782,31 @@ function loadReminderState() {
           }
         }
       }
+      if (raw.deliveries && typeof raw.deliveries === 'object' && !Array.isArray(raw.deliveries)) {
+        for (const [key, value] of Object.entries(raw.deliveries)) {
+          if (value && typeof value === 'object') state.deliveries[String(key).slice(0, 240)] = value
+        }
+      }
+      if (Array.isArray(raw.scheduled)) {
+        state.scheduled = raw.scheduled.filter((item) => item && typeof item === 'object' && typeof item.taskId === 'string' && Number.isFinite(Number(item.dueAt))).slice(-500)
+      }
     }
   } catch {}
   reminderCache = { file, state }
   return state
+}
+
+function setReminderDelivery(eventId, patch) {
+  try {
+    const state = loadReminderState()
+    const previous = state.deliveries[eventId] || {}
+    state.deliveries[eventId] = { ...previous, ...patch, updatedAt: Date.now() }
+    const keys = Object.keys(state.deliveries)
+    if (keys.length > 500) {
+      for (const key of keys.slice(0, keys.length - 500)) delete state.deliveries[key]
+    }
+    saveReminderState(state)
+  } catch {}
 }
 
 function saveReminderState(state) {
@@ -665,6 +844,20 @@ export function parseDoingMinutes(value) {
   return Math.round(number)
 }
 
+/** Clean a stored list of responsible-session ids (favorites/recent history). */
+export function normalizeSessionPreferenceIds(value, limit = 80) {
+  if (!Array.isArray(value)) return []
+  const result = []
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const id = item.trim()
+    if (!id || id === '__legacy__' || id === '__new__' || result.includes(id)) continue
+    result.push(id)
+    if (result.length >= limit) break
+  }
+  return result
+}
+
 function loadSettings() {
   const file = settingsFile()
   if (doingSettingsCache.file === file && doingSettingsCache.settings) return doingSettingsCache.settings
@@ -673,6 +866,8 @@ function loadSettings() {
     doingQuestionMinutes: DOING_TIMEOUT_DEFAULT_MINUTES,
     autoReport: DEFAULT_AUTO_REPORT,
     autoStart: DEFAULT_AUTO_START,
+    sessionFavorites: [],
+    sessionRecents: [],
   }
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8'))
@@ -680,6 +875,8 @@ function loadSettings() {
       settings.doingQuestionMinutes = normalizeDoingMinutes(raw.doingQuestionMinutes)
       if (typeof raw.autoReport === 'boolean') settings.autoReport = raw.autoReport
       if (typeof raw.autoStart === 'boolean') settings.autoStart = raw.autoStart
+      settings.sessionFavorites = normalizeSessionPreferenceIds(raw.sessionFavorites, 80)
+      settings.sessionRecents = normalizeSessionPreferenceIds(raw.sessionRecents, 12)
     }
   } catch {}
   doingSettingsCache = { file, settings }
@@ -705,6 +902,8 @@ export function settingsPayload() {
     doingQuestionMinutes: loadSettings().doingQuestionMinutes,
     autoReport: loadSettings().autoReport,
     autoStart: loadSettings().autoStart,
+    sessionFavorites: loadSettings().sessionFavorites,
+    sessionRecents: loadSettings().sessionRecents,
     defaultAutoReport: DEFAULT_AUTO_REPORT,
     defaultAutoStart: DEFAULT_AUTO_START,
     doingQuestionDefaultMinutes: DOING_TIMEOUT_DEFAULT_MINUTES,
@@ -749,7 +948,12 @@ function checkDoingTimeouts(now = Date.now()) {
   let result
   try { result = settleDoingTasks(planner, loadSettings(), now) } catch { return [] }
   if (result.changed) {
-    try { savePlanner(planner) } catch {}
+    try {
+      planner.revision = (Number(planner.revision) || 0) + 1
+      planner.updatedAt = now
+      savePlanner(sanitizePlanner(planner))
+      broadcastBoardChange(planner.revision)
+    } catch {}
   }
   return result.moved
 }
@@ -759,7 +963,9 @@ function setSettingsPatch(patch) {
   const hasMinutes = Object.prototype.hasOwnProperty.call(body, 'doingQuestionMinutes')
   const hasAutoReport = Object.prototype.hasOwnProperty.call(body, 'autoReport')
   const hasAutoStart = Object.prototype.hasOwnProperty.call(body, 'autoStart')
-  if (!hasMinutes && !hasAutoReport && !hasAutoStart) {
+  const hasFavorites = Object.prototype.hasOwnProperty.call(body, 'sessionFavorites')
+  const hasRecents = Object.prototype.hasOwnProperty.call(body, 'sessionRecents')
+  if (!hasMinutes && !hasAutoReport && !hasAutoStart && !hasFavorites && !hasRecents) {
     throw Object.assign(new Error('没有可保存的设置'), { status: 400 })
   }
   const next = { ...loadSettings() }
@@ -775,6 +981,18 @@ function setSettingsPatch(patch) {
       throw Object.assign(new Error('自启动开关参数不对'), { status: 400 })
     }
     next.autoStart = body.autoStart
+  }
+  if (hasFavorites) {
+    if (!Array.isArray(body.sessionFavorites)) {
+      throw Object.assign(new Error('收藏的会话列表参数不对'), { status: 400 })
+    }
+    next.sessionFavorites = normalizeSessionPreferenceIds(body.sessionFavorites, 80)
+  }
+  if (hasRecents) {
+    if (!Array.isArray(body.sessionRecents)) {
+      throw Object.assign(new Error('最近使用的会话列表参数不对'), { status: 400 })
+    }
+    next.sessionRecents = normalizeSessionPreferenceIds(body.sessionRecents, 12)
   }
   try {
     saveSettings(next)
@@ -860,6 +1078,8 @@ export function collectDueReminders(planner, state, now, graceMs = REMINDER_WIND
         content: content.slice(0, 500),
         responsibleSession: String(task.responsibleSession || '').trim(),
         responsibleSessionId: String(task.responsibleSessionId || '').trim(),
+        dueAt: due,
+        late: late > REMINDER_WINDOW_MS,
         createdAt: now,
       })
     }
@@ -885,7 +1105,12 @@ function pruneReminderEvents(now) {
 
 export function currentReminderPayload(now = Date.now()) {
   const state = loadReminderState()
-  return { enabled: state.enabled, events: pruneReminderEvents(now) }
+  return {
+    enabled: state.enabled,
+    events: pruneReminderEvents(now).map((event) => ({ ...event, delivery: state.deliveries[event.id] || event.sessionDelivery || null })),
+    deliveries: state.deliveries,
+    scheduled: (state.scheduled || []).filter((item) => Number(item.dueAt) > now),
+  }
 }
 
 async function showSystemNotification(event) {
@@ -917,7 +1142,19 @@ export function checkReminders(now = Date.now()) {
   let planner
   try { planner = loadPlanner() } catch { return [] }
   let events = []
-  try { events = collectDueReminders(planner, state, now) } catch { return [] }
+  try { events = collectDueReminders(planner, state, now, REMINDER_CATCHUP_MS) } catch { return [] }
+  try {
+    const dueScheduled = (state.scheduled || []).filter((item) => Number(item.dueAt) <= now && now - Number(item.dueAt) <= REMINDER_CATCHUP_MS)
+    if (dueScheduled.length) {
+      const ids = new Set(dueScheduled.map((item) => item.id))
+      state.scheduled = (state.scheduled || []).filter((item) => !ids.has(item.id))
+      for (const item of dueScheduled) {
+        const task = planner.days[item.dateKey]?.tasks?.find((entry) => entry && entry.id === item.taskId)
+        if (!task || task.status === 'done') continue
+        events.push({ ...item, time: String(task.time || item.time || '').trim(), title: String(task.title || '').trim() || '任务到点了', content: String(task.content || '').trim().slice(0, 500), index: task.index, snoozed: true, late: false, createdAt: now })
+      }
+    }
+  } catch {}
   const pruned = pruneFiredReminders(state, now)
   if (events.length || pruned) {
     try { saveReminderState(state) } catch {}
@@ -926,6 +1163,10 @@ export function checkReminders(now = Date.now()) {
     const liveUntil = now + REMINDER_REPEAT_MS
     const stored = events.map((event) => ({ ...event, expiresAt: liveUntil }))
     reminderEvents = [...pruneReminderEvents(now), ...stored].slice(-20)
+    for (const event of stored) {
+      state.deliveries[event.id] = { status: event.responsibleSessionId ? 'queued' : 'local', attempts: 0, at: now, updatedAt: now }
+    }
+    try { saveReminderState(state) } catch {}
     for (const event of stored) {
       showSystemNotification(event).catch(() => {})
       if (event.responsibleSessionId) deliverReminderToSession(event).catch(() => {})
@@ -989,9 +1230,55 @@ function triggerManualReminder(dateKey, taskId) {
     expiresAt: now + REMINDER_REPEAT_MS,
   }
   reminderEvents = [...pruneReminderEvents(now), event].slice(-20)
+  try {
+    const state = loadReminderState()
+    state.deliveries[event.id] = { status: event.responsibleSessionId ? 'queued' : 'local', attempts: 0, at: now, updatedAt: now, manual: true }
+    saveReminderState(state)
+  } catch {}
   showSystemNotification(event).catch(() => {})
   if (event.responsibleSessionId) deliverReminderToSession(event).catch(() => {})
   return { event, reminder: currentReminderPayload(now) }
+}
+
+function snoozeReminder(taskId, minutes, dateKey = '') {
+  const wantedId = text(taskId, 140).trim()
+  const mins = Number(minutes)
+  if (!wantedId || !Number.isFinite(mins) || mins < 1 || mins > 14 * 24 * 60) {
+    throw Object.assign(new Error('稍后提醒的时间不对'), { status: 400 })
+  }
+  let planner
+  try { planner = loadPlanner() } catch { throw Object.assign(new Error('任务栏数据暂时读不出来'), { status: 500 }) }
+  let foundDay = text(dateKey, 20)
+  let task = planner.days[foundDay]?.tasks?.find((item) => item && item.id === wantedId) || null
+  if (!task) {
+    for (const [dayKey, board] of Object.entries(planner.days)) {
+      if (!board || !Array.isArray(board.tasks)) continue
+      task = board.tasks.find((item) => item && item.id === wantedId) || null
+      if (task) { foundDay = dayKey; break }
+    }
+  }
+  if (!task) throw Object.assign(new Error('任务栏里已经找不到这条任务了'), { status: 404 })
+  const now = Date.now()
+  const state = loadReminderState()
+  state.scheduled = (state.scheduled || []).filter((item) => item.taskId !== task.id)
+  const item = {
+    id: `snooze|${task.id}|${now}`,
+    taskId: task.id,
+    dateKey: foundDay,
+    index: task.index,
+    time: String(task.time || '').trim(),
+    title: String(task.title || '').trim() || '任务到点了',
+    content: String(task.content || '').trim().slice(0, 500),
+    responsibleSession: String(task.responsibleSession || '').trim(),
+    responsibleSessionId: String(task.responsibleSessionId || '').trim(),
+    dueAt: now + Math.round(mins * 60000),
+    createdAt: now,
+    snoozed: true,
+  }
+  state.scheduled.push(item)
+  saveReminderState(state)
+  reminderEvents = pruneReminderEvents(now).filter((event) => event.taskId !== task.id)
+  return { scheduled: item, reminder: currentReminderPayload(now) }
 }
 
 async function handleReminderRequest(req, res) {
@@ -1004,6 +1291,11 @@ async function handleReminderRequest(req, res) {
       const body = await readBody(req)
       if (body && typeof body === 'object' && body.action === 'remind') {
         const result = triggerManualReminder(body.dateKey, body.taskId)
+        sendJson(res, 200, { ok: true, ...result })
+        return
+      }
+      if (body && typeof body === 'object' && body.action === 'snooze') {
+        const result = snoozeReminder(body.taskId, body.minutes, body.dateKey)
         sendJson(res, 200, { ok: true, ...result })
         return
       }
@@ -1191,7 +1483,7 @@ function reminderPromptText(event) {
   return lines.join('\n')
 }
 
-async function deliverReminderToSession(event) {
+async function deliverReminderToSession(event, attempt = 1) {
   const sessionId = String(event.responsibleSessionId || '').trim()
   if (!sessionId) return null
   const controller = getHostService('sessionController')
@@ -1201,9 +1493,12 @@ async function deliverReminderToSession(event) {
     at: Date.now(),
     ok: false,
   }
+  setReminderDelivery(event.id, { status: 'sending', attempts: attempt, sessionId, title: String(event.responsibleSession || '').slice(0, 120), error: '' })
   if (!controller || typeof controller.prompt !== 'function') {
     delivery.error = 'DSH 会话服务暂时不可用'
     event.sessionDelivery = delivery
+    setReminderDelivery(event.id, { status: 'failed', attempts: attempt, error: delivery.error })
+    scheduleReminderRetry(event, attempt)
     return delivery
   }
   const guard = sessionAbort(15000)
@@ -1224,7 +1519,20 @@ async function deliverReminderToSession(event) {
   }
   delivery.finishedAt = Date.now()
   event.sessionDelivery = delivery
+  if (delivery.ok) {
+    setReminderDelivery(event.id, { status: 'sent', attempts: attempt, at: delivery.finishedAt, error: '' })
+  } else {
+    setReminderDelivery(event.id, { status: 'failed', attempts: attempt, error: delivery.error || '送达失败' })
+    scheduleReminderRetry(event, attempt)
+  }
   return delivery
+}
+
+function scheduleReminderRetry(event, attempt) {
+  if (attempt >= 3) return
+  const delay = attempt === 1 ? 10000 : 30000
+  const timer = setTimeout(() => { deliverReminderToSession(event, attempt + 1).catch(() => {}) }, delay)
+  if (typeof timer.unref === 'function') timer.unref()
 }
 
 async function handleSessionsRequest(req, res) {
@@ -1353,6 +1661,10 @@ async function handleDesktopWindowRequest(state, req, res) {
       await handleSessionsRequest(req, res)
       return
     }
+    if (relative === 'events') {
+      openBoardEvents(req, res, 'desktop')
+      return
+    }
     if (relative === 'state') {
       if (req.method === 'GET') {
         try { checkReminders() } catch {}
@@ -1363,8 +1675,18 @@ async function handleDesktopWindowRequest(state, req, res) {
       }
       if (req.method === 'POST') {
         const body = await readBody(req)
-        const planner = sanitizePlanner(body && (body.planner || body.board))
-        savePlanner(planner)
+        let current = null
+        try { current = loadPlanner() } catch {}
+        let planner
+        try {
+          planner = commitPlanner(body && (body.planner || body.board), Object.prototype.hasOwnProperty.call(body || {}, 'baseRevision') ? body.baseRevision : undefined, { current })
+        } catch (error) {
+          if (error && error.code === 'conflict') {
+            sendJson(res, 409, { ok: false, code: 'conflict', error: error.message, planner: error.planner, usage: usageSnapshot(error.planner) })
+            return
+          }
+          throw error
+        }
         try { ensureUsageBaselines(planner) } catch {}
         try { checkReminders() } catch {}
         let latest = planner
@@ -1570,8 +1892,13 @@ export function createHandler() {
       const isReminder = url.pathname === `${API_PREFIX}/reminder`
       const isSettings = url.pathname === `${API_PREFIX}/settings`
       const isSessions = url.pathname === `${API_PREFIX}/sessions`
-      if (!isState && !isPopout && !isReminder && !isSettings && !isSessions) {
+      const isEvents = url.pathname === `${API_PREFIX}/events`
+      if (!isState && !isPopout && !isReminder && !isSettings && !isSessions && !isEvents) {
         sendJson(res, 404, { ok: false, error: '没有这个任务栏接口' })
+        return
+      }
+      if (isEvents) {
+        openBoardEvents(req, res, 'dsh')
         return
       }
       if (isReminder) {
@@ -1606,8 +1933,18 @@ export function createHandler() {
       }
       if (req.method === 'POST') {
         const body = await readBody(req)
-        const planner = sanitizePlanner(body && (body.planner || body.board))
-        savePlanner(planner)
+        let current = null
+        try { current = loadPlanner() } catch {}
+        let planner
+        try {
+          planner = commitPlanner(body && (body.planner || body.board), body && body.baseRevision, { current })
+        } catch (error) {
+          if (error && error.code === 'conflict') {
+            sendJson(res, 409, { ok: false, code: 'conflict', error: error.message, planner: error.planner, usage: usageSnapshot(error.planner) })
+            return
+          }
+          throw error
+        }
         try { ensureUsageBaselines(planner) } catch {}
         try { checkReminders() } catch {}
         let latest = planner
@@ -1701,6 +2038,8 @@ const TASKBOARD_TOOL_SPEC = {
       isBig: { type: 'boolean', description: '是否大任务（可挂子任务的容器）。先 add 大任务时传 true；普通任务不传' },
       parentId: { type: 'string', description: '上级大任务的 id。子任务 add 时传大任务 id；update 时传空字符串可改成独立任务' },
       collapsed: { type: 'boolean', description: '大任务时是否收起（true=收起子任务，false=展开）；普通任务忽略' },
+      repeat: { type: 'string', enum: ['', 'daily', 'weekly'], description: '重复：空=不重复，daily=每天，weekly=每周（配合 repeatWeekday）' },
+      repeatWeekday: { type: 'integer', description: '每周重复的星期：0=周日、1=周一…6=周六' },
     },
     required: ['action'],
     additionalProperties: false,
@@ -1819,6 +2158,9 @@ function taskboardTaskView(task) {
     isBig: task.isBig === true,
     parentId: task.parentId || '',
     collapsed: task.collapsed === true,
+    repeat: task.repeat || '',
+    repeatWeekday: task.repeatWeekday === null || task.repeatWeekday === undefined ? null : task.repeatWeekday,
+    repeatFromId: task.repeatFromId || '',
   }
 }
 
@@ -1928,6 +2270,14 @@ function applyTaskboardPatch(task, patch, dateKey, settings, now) {
   if (patch.isBig !== undefined) next.isBig = patch.isBig === true
   if (patch.parentId !== undefined) next.parentId = String(patch.parentId || '').trim().slice(0, 140)
   if (patch.collapsed !== undefined) next.collapsed = patch.collapsed === true
+  if (patch.repeat !== undefined) {
+    next.repeat = patch.repeat === 'daily' || patch.repeat === 'weekly' ? patch.repeat : ''
+    if (next.repeat !== 'weekly') next.repeatWeekday = null
+  }
+  if (patch.repeatWeekday !== undefined) {
+    const weekday = Number(patch.repeatWeekday)
+    next.repeatWeekday = next.repeat === 'weekly' && Number.isInteger(weekday) && weekday >= 0 && weekday <= 6 ? weekday : null
+  }
   if (patch.weight !== undefined) next.weight = clampTaskboardWeight(patch.weight, next.weight)
   if (patch.progress !== undefined) next.progress = clampTaskboardProgress(patch.progress, next.progress)
   if (patch.status !== undefined) {
@@ -2010,6 +2360,9 @@ export async function executeTaskboardTool(input, exec) {
       isBig: wantsBig,
       parentId,
       collapsed: false,
+      repeat: args.repeat === 'daily' || args.repeat === 'weekly' ? args.repeat : '',
+      repeatWeekday: Number.isInteger(Number(args.repeatWeekday)) && Number(args.repeatWeekday) >= 0 && Number(args.repeatWeekday) <= 6 ? Number(args.repeatWeekday) : null,
+      repeatFromId: '',
     }
     if (status === 'done' && !task.result) throw new Error('创建时如果要直接归已完成，需要 result 写清结果')
     if (status === 'question' && !task.keanNote) throw new Error('创建时如果要直接归任务有疑问，需要用 keanNote 写清卡点')
@@ -2034,8 +2387,11 @@ export async function executeTaskboardTool(input, exec) {
       task.reportAt = now
     }
     board.tasks.push(task)
+    planner.revision = (Number(planner.revision) || 0) + 1
+    planner.updatedAt = now
     const saved = sanitizePlanner(planner)
     savePlanner(saved)
+    broadcastBoardChange(saved.revision)
     try { ensureUsageBaselines(saved) } catch {}
     const stored = saved.days[dateKey].tasks.find((item) => item.id === task.id) || task
     const summary = taskboardSummary(saved, dateKey)
@@ -2056,6 +2412,8 @@ export async function executeTaskboardTool(input, exec) {
     if (Object.prototype.hasOwnProperty.call(args, key) && args[key] !== undefined) patch[key] = args[key]
   }
   if (args.weight !== undefined) patch.weight = args.weight
+  if (args.repeat !== undefined) patch.repeat = args.repeat
+  if (args.repeatWeekday !== undefined) patch.repeatWeekday = args.repeatWeekday
   if (args.progress !== undefined) patch.progress = args.progress
   if (args.status !== undefined && action === 'update') patch.status = args.status
   const sessionChoice = await taskboardSessionPatch(args, sessions)
@@ -2120,8 +2478,11 @@ export async function executeTaskboardTool(input, exec) {
   const index = planner.days[dateKey].tasks.indexOf(current)
   if (index < 0) throw new Error('任务状态已经变化，请先 list 再重试')
   planner.days[dateKey].tasks[index] = next
+  planner.revision = (Number(planner.revision) || 0) + 1
+  planner.updatedAt = now
   const saved = sanitizePlanner(planner)
   savePlanner(saved)
+  broadcastBoardChange(saved.revision)
   if (next.status === 'doing' || current.status !== next.status) {
     try { ensureUsageBaselines(saved) } catch {}
   }

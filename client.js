@@ -16,7 +16,8 @@ window.__ModuleLoader__.load({
 
     const PACKAGE = '@dsh-local/view-26c325e0-8b34-487c-bc19-72e8fb511475'
     const NS = 'todayTaskboard'
-const API = '/api/today-taskboard-26c325e0/state'
+    const API = '/api/today-taskboard-26c325e0/state'
+    const EVENTS_API = '/api/today-taskboard-26c325e0/events'
 const REMINDER_API = '/api/today-taskboard-26c325e0/reminder'
 const SETTINGS_API = '/api/today-taskboard-26c325e0/settings'
 const SESSIONS_API = '/api/today-taskboard-26c325e0/sessions'
@@ -56,6 +57,117 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
     function weightLabel(value) {
       const found = WEIGHTS.find((item) => item.value === weightOf({ weight: value }))
       return found ? found.label : WEIGHTS[0].label
+    }
+    const QUICK_TEMPLATES = [
+      { key: 'report', label: '写周报', text: '明天 10:00 写周报 权重3' },
+      { key: 'meeting', label: '开会', text: '明天 14:00 开会 权重3' },
+      { key: 'follow', label: '跟进事项', text: '明天 09:30 跟进事项 权重3' },
+      { key: 'review', label: '每日复盘', text: '每天 21:00 每日复盘 权重2' },
+      { key: 'buy', label: '采购', text: '今天 18:00 采购日用品 权重1' },
+    ]
+    function tbkQuickPad(value) { return String(value).padStart(2, '0') }
+    function tbkQuickDateKey(date) {
+      return date.getFullYear() + '-' + tbkQuickPad(date.getMonth() + 1) + '-' + tbkQuickPad(date.getDate())
+    }
+    function tbkQuickDate(key) {
+      const p = String(key || '').split('-').map(Number)
+      return new Date(p[0] || 1970, (p[1] || 1) - 1, p[2] || 1)
+    }
+    function tbkQuickShift(key, delta) {
+      const d = tbkQuickDate(key)
+      d.setDate(d.getDate() + delta)
+      return tbkQuickDateKey(d)
+    }
+    function tbkRepeatLabel(task) {
+      if (!task || !task.repeat) return '不重复'
+      if (task.repeat === 'daily') return '每天'
+      const days = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+      return '每周' + (Number.isInteger(task.repeatWeekday) ? days[task.repeatWeekday].replace('周', '') : '')
+    }
+    function tbkNextRepeatKey(dateKey, task) {
+      if (!task || !task.repeat) return ''
+      if (task.repeat === 'daily') return tbkQuickShift(dateKey, 1)
+      if (task.repeat === 'weekly') {
+        const current = tbkQuickDate(dateKey).getDay()
+        const target = Number.isInteger(task.repeatWeekday) ? task.repeatWeekday : current
+        let diff = (target - current + 7) % 7
+        if (diff === 0) diff = 7
+        return tbkQuickShift(dateKey, diff)
+      }
+      return ''
+    }
+    // Small Chinese quick-capture parser. It only fills fields the user
+    // explicitly typed; the preview is always shown before anything is saved.
+    function tbkParseQuick(raw, defaultDate) {
+      const original = String(raw || '').trim()
+      if (!original) return { ok: false, error: '先写下要做的事，比如「明天 10:00 写周报 权重3」' }
+      let s = ' ' + original.replace(/\s+/g, ' ') + ' '
+      const now = new Date()
+      const today = tbkQuickDateKey(now)
+      let dateKey = validDateKey(defaultDate) ? defaultDate : today
+      let dateLabel = ''
+      let explicitDate = false
+      let time = ''
+      let weight = 1
+      let repeat = ''
+      let repeatWeekday = null
+      const cut = (match) => { s = s.slice(0, match.index) + ' ' + s.slice(match.index + match[0].length) }
+      let m
+      const weekIndex = (ch) => ({ '日': 0, '天': 0, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6 })[ch]
+      // Repeat phrases first, so "每周一" is not mistaken for a one-off "周一".
+      if ((m = /每(?:天|日)/.exec(s))) { repeat = 'daily'; dateLabel = '每天'; cut(m); s = s.replace(/重复$/, ' ') }
+      else if ((m = /每(?:周|星期)([一二三四五六日天])?/.exec(s))) {
+        repeat = 'weekly'
+        if (m[1]) { repeatWeekday = weekIndex(m[1]); dateLabel = '每' + (m[1] === '天' ? '周日' : '周' + m[1]) }
+        else dateLabel = '每周'
+        cut(m)
+      }
+      // Date: ISO, M月D日, relative words, then weekday names.
+      if ((m = /(\d{4})[-/](\d{1,2})[-/](\d{1,2})/.exec(s))) {
+        const yy = Number(m[1]); const mm = Number(m[2]); const dd = Number(m[3])
+        const test = new Date(yy, mm - 1, dd)
+        if (test.getFullYear() === yy && test.getMonth() === mm - 1 && test.getDate() === dd) {
+          dateKey = yy + '-' + tbkQuickPad(mm) + '-' + tbkQuickPad(dd); explicitDate = true; cut(m)
+        }
+      } else if ((m = /(\d{1,2})月(\d{1,2})[日号]?/.exec(s))) {
+        let yy = now.getFullYear(); const mm = Number(m[1]); const dd = Number(m[2])
+        let test = new Date(yy, mm - 1, dd)
+        if (test.getMonth() !== mm - 1 || test.getDate() !== dd) return { ok: false, error: '日期看起来不对，检查一下月份和日期。' }
+        if (tbkQuickDateKey(test) < today) { yy += 1; test = new Date(yy, mm - 1, dd) }
+        dateKey = tbkQuickDateKey(test); explicitDate = true; cut(m)
+      } else if (/大后天/.test(s)) { dateKey = tbkQuickShift(today, 3); explicitDate = true; s = s.replace('大后天', ' ') }
+      else if (/后天/.test(s)) { dateKey = tbkQuickShift(today, 2); explicitDate = true; s = s.replace('后天', ' ') }
+      else if (/明天|明日|明早|明晚/.test(s)) { dateKey = tbkQuickShift(today, 1); explicitDate = true; s = s.replace(/明天|明日|明早|明晚/, ' ') }
+      else if (/今天|今日|今晚|今早/.test(s)) { dateKey = today; explicitDate = true; s = s.replace(/今天|今日|今晚|今早/, ' ') }
+      else if ((m = /(下)?(?:周|星期)([一二三四五六日天])/.exec(s))) {
+        const target = weekIndex(m[2]); const cur = tbkQuickDate(today).getDay()
+        let diff = (target - cur + 7) % 7
+        if (m[1]) diff += 7
+        dateKey = tbkQuickShift(today, diff); explicitDate = true; cut(m)
+      }
+      // Time: HH:mm / H点 / H点半 / 下午3点.
+      if ((m = /(凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|今晚)?\s*(\d{1,2})\s*(?:[:：]|点|时)\s*(\d{1,2})?\s*分?/.exec(s))) {
+        let hh = Number(m[2]); let mm = m[3] ? Number(m[3]) : 0
+        const period = m[1] || ''
+        if (/下午|傍晚|晚上|今晚/.test(period) && hh < 12) hh += 12
+        if (period === '中午' && hh < 11) hh += 12
+        if (/凌晨|清晨|早上|上午/.test(period) && hh === 12) hh = 0
+        if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return { ok: false, error: '时间看起来不对，比如可以写 09:30 或 下午 3 点。' }
+        time = tbkQuickPad(hh) + ':' + tbkQuickPad(mm); cut(m)
+      }
+      // Weight: explicit "权重 4" or "4级".
+      if ((m = /(?:权重|重要度|优先级)\s*[:：]?\s*([1-5])/.exec(s))) { weight = Number(m[1]); cut(m) }
+      else if ((m = /([1-5])\s*级/.exec(s))) { weight = Number(m[1]); cut(m) }
+      if (/最高优先级/.test(s)) { weight = 5; s = s.replace(/最高优先级/, ' ') }
+      let title = s.replace(/[，,。；;：:、]+/g, ' ').replace(/\s+/g, ' ').trim()
+      title = title.replace(/^(?:记一下|记下|添加任务|新增任务|待办)\s*/i, '').trim()
+      if (!title) return { ok: false, error: '还没认出任务名，写清要做什么，比如「明天 10:00 写周报 权重3」。' }
+      if (repeat === 'weekly' && repeatWeekday !== null && !explicitDate) {
+        const cur = tbkQuickDate(today).getDay()
+        dateKey = tbkQuickShift(today, (repeatWeekday - cur + 7) % 7)
+      }
+      if (!time) time = tbkQuickPad(now.getHours()) + ':' + tbkQuickPad(now.getMinutes())
+      return { ok: true, title: title.slice(0, 300), content: original.slice(0, 8000), time, weight, repeat, repeatWeekday: repeat === 'weekly' ? repeatWeekday : null, dateKey, dateLabel }
     }
     function reportStamp(ms) {
       const date = new Date(ms || Date.now())
@@ -112,8 +224,22 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       ]
       if (Number(t.cacheWriteTokens) > 0) parts.push('缓存写入 ' + formatTokens(t.cacheWriteTokens) + ' tok')
       parts.push('合计 ' + formatTokens(t.total) + ' tok')
+      if (info && Array.isArray(info.models) && info.models.length) {
+        parts.push('按模型：' + info.models.map((m) => (m.model || '未知') + ' ' + formatTokens(m.tokens && m.tokens.total) + ' tok').join(' / '))
+      }
       return parts.join(' · ') + (info && info.model ? ' · ' + info.model : '') +
         ' · 按 DeepSeek 官方价估算（人民币），不是账单金额'
+    }
+    function usageModelsBlock(info) {
+      if (!info) return null
+      const list = Array.isArray(info.models) && info.models.length
+        ? info.models
+        : (info.model ? [{ model: info.model, tokens: info.tokens, costCny: info.costCny }] : [])
+      if (!list.length) return null
+      return h('span', { className: 'tbk-usage-models' }, list.map((item, i) => h('span', { key: (item.model || 'unknown') + i, className: 'tbk-usage-model' },
+        (item.model || '未知模型') + '：' + formatTokens(item.tokens && item.tokens.total) + ' tok · ' +
+        (item.costCny === null || item.costCny === undefined ? '暂无价目' : '约 ' + formatCny(item.costCny) + ' 人民币'),
+        i < list.length - 1 ? h('br', null) : null)))
     }
     function mergeUsageInfos(infos) {
       const list = (infos || []).filter(Boolean)
@@ -122,7 +248,8 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       let cost = 0
       let costKnown = true
       let active = false
-      const models = []
+      const modelNames = []
+      const modelMap = new Map()
       const starts = []
       const updates = []
       let peak = false
@@ -132,7 +259,19 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
         if (info.costCny === null || info.costCny === undefined) costKnown = false
         else cost += Number(info.costCny) || 0
         if (info.active) active = true
-        if (info.model && models.indexOf(info.model) < 0) models.push(info.model)
+        if (info.model && modelNames.indexOf(info.model) < 0) modelNames.push(info.model)
+        const rows = Array.isArray(info.models) && info.models.length
+          ? info.models
+          : (info.model ? [{ model: info.model, tokens: info.tokens, costCny: info.costCny }] : [])
+        for (const row of rows) {
+          const name = row.model || info.model || '未知模型'
+          const cur = modelMap.get(name) || { model: name, tokens: { uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, total: 0 }, costCny: 0, costKnown: true }
+          const rt = row.tokens || {}
+          for (const key of Object.keys(cur.tokens)) cur.tokens[key] += Math.max(0, Number(rt[key]) || 0)
+          if (row.costCny === null || row.costCny === undefined) cur.costKnown = false
+          else cur.costCny = Math.round((cur.costCny + Number(row.costCny)) * 1e6) / 1e6
+          modelMap.set(name, cur)
+        }
         if (info.startedAt) starts.push(info.startedAt)
         if (info.updatedAt) updates.push(info.updatedAt)
         if (info.peak) peak = true
@@ -140,7 +279,8 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       return {
         tokens,
         costCny: costKnown ? Math.round(cost * 1e6) / 1e6 : null,
-        model: models.join(' / '),
+        model: modelNames.join(' / '),
+        models: Array.from(modelMap.values()).map((item) => ({ model: item.model, tokens: item.tokens, costCny: item.costKnown ? item.costCny : null })),
         active,
         peak,
         startedAt: starts.length ? Math.min.apply(null, starts) : null,
@@ -1216,6 +1356,28 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
   cursor: pointer;
 }
 .tbk-state-btn:hover { background: var(--dsw-alias-interactive-bg-hover); border-color: var(--dsw-alias-border-l3); }
+.tbk-quick-card { display: flex; flex-direction: column; gap: 0.5em; padding: 0.72em 0.8em; border: 1px solid rgba(104, 192, 255, 0.32); border-radius: 0.9em; background: rgba(14, 33, 59, 0.72); }
+.tbk-quick-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25em 0.7em; }
+.tbk-quick-head span { font-size: 0.78em; opacity: 0.72; }
+.tbk-template-row { display: flex; flex-wrap: wrap; gap: 0.36em; }
+.tbk-template-chip { font-size: 0.78em; padding: 0.22em 0.62em; color: var(--dsw-alias-label-primary); background: rgba(61, 123, 183, 0.24); border: 1px solid rgba(112, 183, 245, 0.3); border-radius: 999px; cursor: pointer; }
+.tbk-template-chip:hover { background: rgba(61, 123, 183, 0.42); }
+.tbk-quick-input { width: 100%; box-sizing: border-box; }
+.tbk-quick-preview { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3em 0.6em; padding: 0.5em 0.6em; border-radius: 0.6em; background: rgba(8, 22, 40, 0.7); font-size: 0.84em; line-height: 1.45; }
+.tbk-quick-preview > span { flex: 1 1 100%; }
+.tbk-quick-error { color: var(--dsw-alias-state-error-primary, #ff9b9b); font-size: 0.84em; }
+.tbk-quick-confirm { padding: 0.28em 0.8em; }
+.tbk-filter-selects { display: grid; grid-template-columns: 1fr 1fr; gap: 0.42em; margin-top: 0.46em; }
+.tbk-filter-selects select { min-width: 0; width: 100%; font-size: 0.82em; padding: 0.48em 0.5em; }
+.tbk-filter-active { display: flex; align-items: center; justify-content: space-between; gap: 0.5em; margin-top: 0.38em; font-size: 0.8em; opacity: 0.9; }
+.tbk-repeat-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4em 0.6em; margin: 0.18em 0 0.38em; }
+.tbk-repeat-field { display: inline-flex; align-items: center; gap: 0.35em; font-size: 0.8em; }
+.tbk-repeat-select { width: auto; min-width: 5.8em; padding: 0.2em 0.4em; font-size: 0.92em; }
+.tbk-repeat-hint { font-size: 0.78em; opacity: 0.72; }
+.tbk-copy-btn { margin-left: auto; font-size: 0.78em; padding: 0.22em 0.55em; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l2); border-radius: 0.55em; cursor: pointer; }
+.tbk-copy-btn:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.tbk-fold-bar { display: flex; justify-content: center; padding: 0.45em 0 0.2em; }
+.tbk-fold-bar .tbk-retry-link { font: inherit; font-size: 0.86em; color: #8ed0ff; background: transparent; border: 0; text-decoration: underline; cursor: pointer; padding: 0.4em; }
 .tbk-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 @keyframes tbk-spin { to { transform: rotate(360deg); } }
 @keyframes tbk-pulse { 0%, 100% { opacity: 0.35; transform: scale(0.86); } 50% { opacity: 1; transform: scale(1); } }
@@ -1449,6 +1611,16 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
 .tbk-select optgroup { color: #9fc6ef; font-weight: 700; }
 .tbk-select:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
 .tbk-session-select { width: 100%; }
+.tbk-session-tools { display: flex; align-items: center; gap: 0.35em; min-width: 0; }
+.tbk-session-search { flex: 1 1 auto; min-width: 0; height: 1.95em; padding: 0.15em 0.55em; font-size: 0.78em; }
+.tbk-session-fav {
+  flex: none; width: 2.15em; height: 2.05em; padding: 0; border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 0.5em; background: var(--dsw-alias-bg-layer-2); color: #ffd27d;
+  font: inherit; font-size: 0.9em; line-height: 1; cursor: pointer;
+}
+.tbk-session-fav:hover:not(:disabled) { border-color: #ffd27d; background: rgba(255, 199, 97, 0.14); }
+.tbk-session-fav--on { border-color: rgba(255, 210, 125, 0.72); background: rgba(255, 199, 97, 0.16); }
+.tbk-session-fav:disabled { opacity: 0.38; cursor: default; }
 .tbk-quick-progress {
   flex: 0 0 auto; padding-bottom: 0.3em; white-space: nowrap;
   font-size: 0.84em; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums;
@@ -1461,6 +1633,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
 }
 .tbk-usage-main strong { color: #a9dcff; font-weight: 700; font-variant-numeric: tabular-nums; }
 .tbk-usage-sub { font-size: 0.92em; color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); }
+.tbk-usage-models { display: block; width: 100%; margin-top: 0.12em; font-size: 0.86em; line-height: 1.55; color: var(--dsw-alias-label-secondary); }
 .tbk-usage--muted { justify-content: flex-start; border-style: dashed; font-size: 0.78em; color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); }
 .tbk-usage--active { border-color: rgba(102, 199, 255, 0.58); background: rgba(70, 150, 230, 0.14); }
 .tbk-card--big { border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 30%, var(--dsw-alias-border-l1)); }
@@ -1499,6 +1672,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
 }
 .tbk-session-warn { border-color: rgba(255, 176, 96, 0.4); background: rgba(255, 176, 96, 0.1); color: var(--dsw-alias-label-secondary); }
 .tbk-session-note .tbk-reminder-close { flex: none; }
+.tbk-undo-bar { align-items: center; }
 .tbk-tab {
   --tbk-tone: var(--dsw-alias-state-business-primary);
   appearance: none;
@@ -1808,6 +1982,10 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
 }
 .tbk-reminder-close:hover { background: rgba(255, 205, 116, 0.25); }
 .tbk-reminder-close:focus-visible { outline: 2px solid #ffd58c; outline-offset: 1px; }
+.tbk-reminder-delivery { margin-top: 0.2em; font-size: 0.86em; color: #ffe0a8; opacity: 0.92; }
+.tbk-reminder-actions { display: flex; flex-wrap: wrap; gap: 0.35em; margin-top: 0.35em; }
+.tbk-snooze-btn { border: 1px solid rgba(255, 210, 130, 0.45); border-radius: 999px; background: rgba(60, 45, 20, 0.5); color: #ffe4b5; padding: 0.12em 0.6em; font-size: 0.8em; cursor: pointer; }
+.tbk-snooze-btn:hover { background: rgba(255, 205, 116, 0.25); }
 
 /* The always-reachable entry when the board is collapsed or in its own window. */
 .tbk-entry-dock {
@@ -2202,7 +2380,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       return ordered
     }
 
-    const TaskCard = React.memo(function TaskCard({ task, dateKey, tr, onUpdate, onRemove, confirming, onAskRemove, onCancelRemove, sessions, onCreateSession, sessionBusy, sessionSections, scanning, onScanSessions, onRemind, reminding, usage, children, allTasks, onAddSubtask }) {
+    const TaskCard = React.memo(function TaskCard({ task, dateKey, tr, onUpdate, onRemove, confirming, onAskRemove, onCancelRemove, onCopy, sessions, onCreateSession, sessionBusy, sessionSections, scanning, onScanSessions, onRemind, reminding, usage, children, allTasks, onAddSubtask, sessionFavorites, sessionRecents, onToggleSessionFavorite, onRememberSession }) {
       const status = statusOf(task)
       const weight = weightOf(task)
       const filled = ['result', 'userNote', 'keanNote'].filter((key) => Boolean(task[key])).length
@@ -2215,6 +2393,22 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       const sessionValue = task.responsibleSessionId || (matched ? matched.id : (legacyName ? '__legacy__' : ''))
       const optionGroups = sessionOptionGroups(sessionList, sessionSections)
       const missingAssigned = Boolean(sessionValue && sessionValue !== '__legacy__' && sessionList.length && !sessionList.some((item) => item.id === sessionValue))
+      const [sessionQuery, setSessionQuery] = useState('')
+      const favoriteIds = Array.isArray(sessionFavorites) ? sessionFavorites : []
+      const recentIds = Array.isArray(sessionRecents) ? sessionRecents : []
+      const normalizedSessionQuery = sessionQuery.trim().toLowerCase()
+      const matchesSessionQuery = (session) => !normalizedSessionQuery || [session.title, session.sectionTitle, session.section]
+        .some((value) => String(value || '').toLowerCase().includes(normalizedSessionQuery))
+      let filteredSessions = sessionList.filter(matchesSessionQuery)
+      const selectedInSessions = sessionValue && sessionValue !== '__legacy__' ? sessionList.find((item) => item.id === sessionValue) : null
+      if (selectedInSessions && !filteredSessions.some((item) => item.id === selectedInSessions.id)) filteredSessions = [...filteredSessions, selectedInSessions]
+      const favoriteSet = new Set(favoriteIds)
+      const recentSet = new Set(recentIds)
+      const favoriteSessions = filteredSessions.filter((session) => favoriteSet.has(session.id))
+      const recentSessions = filteredSessions.filter((session) => !favoriteSet.has(session.id) && recentSet.has(session.id))
+      const otherSessionGroups = sessionOptionGroups(filteredSessions.filter((session) => !favoriteSet.has(session.id) && !recentSet.has(session.id)), sessionSections)
+      const canFavoriteSession = Boolean(selectedInSessions)
+      const sessionIsFavorite = Boolean(selectedInSessions && favoriteSet.has(selectedInSessions.id))
       const usageInfo = task.responsibleSessionId && usage ? usage[task.id] : null
       const childTasks = Array.isArray(children) ? children : []
       const isBig = task.isBig === true || childTasks.length > 0
@@ -2237,7 +2431,8 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                   : usageStrong('约 ' + formatCny(collectiveUsage.costCny) + ' 人民币')),
               h('span', { className: 'tbk-usage-sub' },
                 childTasks.length + ' 条子任务' + (usageInfo ? ' + 本条' : '') + '的用量相加 · ' +
-                (collectiveUsage.active ? '有子任务进行中 · ' : '') + '官方价估算，不是账单')))
+                (collectiveUsage.active ? '有子任务进行中 · ' : '') + '官方价估算，不是账单'),
+                usageModelsBlock(collectiveUsage)))
         : !task.responsibleSessionId
           ? h('div', { className: 'tbk-usage tbk-usage--muted' }, '用量：绑定负责会话后，只在「任务进行中」期间单独累计 token 与花费')
           : status === 'doing'
@@ -2251,7 +2446,8 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                       : usageStrong('约 ' + formatCny(usageInfo.costCny) + ' 人民币')),
                   h('span', { className: 'tbk-usage-sub' },
                     (usageInfo.model ? usageInfo.model + ' · ' : '') + (usageInfo.peak ? '峰时价' : '谷时价') +
-                    (usageInfo.startedAt ? ' · 自 ' + usageClock(usageInfo.startedAt) + ' 开始' : '') + ' · 官方价估算，不是账单')))
+                    (usageInfo.startedAt ? ' · 自 ' + usageClock(usageInfo.startedAt) + ' 开始' : '') + ' · 官方价估算，不是账单'),
+                    usageModelsBlock(usageInfo)))
             : (!usageInfo
               ? h('div', { className: 'tbk-usage tbk-usage--muted' }, '用量：还没开始计量（进入「任务进行中」后才单独累计）')
               : h('div', { className: 'tbk-usage', title: usageTitle(usageInfo) },
@@ -2262,7 +2458,8 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                       : usageStrong('约 ' + formatCny(usageInfo.costCny) + ' 人民币')),
                   h('span', { className: 'tbk-usage-sub' },
                     (usageInfo.model ? usageInfo.model + ' · ' : '') + (usageInfo.peak ? '峰时价' : '谷时价') +
-                    ' · 已结算 · 官方价估算，不是账单')))
+                    ' · 已结算 · 官方价估算，不是账单'),
+                    usageModelsBlock(usageInfo)))
       return h('article', { className: 'tbk-card tbk-card--' + status + (task.parentId ? ' tbk-card--child' : '') + (isBig ? ' tbk-card--big' : '') + (task.collapsed && childTasks.length ? ' is-collapsed' : ''), 'data-task-id': task.id },
         h('div', { className: 'tbk-card-head' },
           h('label', { className: 'tbk-index-field' },
@@ -2326,6 +2523,21 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
           value: task.title || '', placeholder: tr('task.titlePlaceholder'),
           'aria-label': tr('task.title') + '：' + labelName, onChange: change('title'),
         }),
+        h('div', { className: 'tbk-repeat-row' },
+          h('label', { className: 'tbk-repeat-field' },
+            h('span', null, '重复'),
+            h('select', {
+              className: 'tbk-input tbk-repeat-select', value: task.repeat || '', 'aria-label': '重复：' + labelName,
+              onChange: (event) => {
+                const value = event.target.value
+                if (value === 'weekly') {
+                  const weekday = Number.isInteger(task.repeatWeekday) ? task.repeatWeekday : tbkQuickDate(dateKey).getDay()
+                  onUpdate(task.id, { repeat: 'weekly', repeatWeekday: weekday })
+                } else onUpdate(task.id, { repeat: value, repeatWeekday: null })
+              },
+            }, h('option', { value: '' }, '不重复'), h('option', { value: 'daily' }, '每天'), h('option', { value: 'weekly' }, '每周'))),
+          task.repeat ? h('span', { className: 'tbk-repeat-hint' }, task.repeat === 'daily' ? '每天 · 完成后自动生成下一天' : '每周' + '日一二三四五六'[Number.isInteger(task.repeatWeekday) ? task.repeatWeekday : tbkQuickDate(dateKey).getDay()] + ' · 完成后自动生成下一周') : null,
+          h('button', { type: 'button', className: 'tbk-copy-btn', onClick: () => { if (typeof onCopy === 'function') onCopy(task.id) }, title: '复制一条副本：状态重置为未完成' }, '⧉ 复制任务')),
         isBig ? h('div', { className: 'tbk-subtree-bar' },
           h('span', { className: 'tbk-subtree-meta' }, '大任务 · ' + childTasks.length + ' 条子任务' + (childAverageProgress === null ? '' : ' · 平均进度 ' + childAverageProgress + '%')),
           h('span', { className: 'tbk-subtree-actions' },
@@ -2356,6 +2568,21 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                 type: 'button', className: 'tbk-session-scan', disabled: Boolean(scanning),
                 title: '手动重新扫描一次会话列表', onClick: () => { if (typeof onScanSessions === 'function') onScanSessions() },
               }, scanning ? '扫描中…' : '↻ 扫描')),
+            h('div', { className: 'tbk-session-tools' },
+              h('input', {
+                type: 'search', className: 'tbk-input tbk-session-search', value: sessionQuery,
+                placeholder: '搜会话名或工作区…', 'aria-label': '搜索负责会话：' + labelName,
+                onChange: (event) => setSessionQuery(event.target.value),
+              }),
+              h('button', {
+                type: 'button', className: 'tbk-session-fav' + (sessionIsFavorite ? ' tbk-session-fav--on' : ''),
+                disabled: !canFavoriteSession,
+                title: !canFavoriteSession ? '先选中一个会话再收藏' : (sessionIsFavorite ? '取消收藏这个会话' : '收藏这个会话'),
+                'aria-label': (sessionIsFavorite ? '取消收藏' : '收藏') + '负责会话' + (selectedInSessions ? '：' + selectedInSessions.title : ''),
+                onClick: () => {
+                  if (canFavoriteSession && typeof onToggleSessionFavorite === 'function') onToggleSessionFavorite(selectedInSessions.id)
+                },
+              }, sessionIsFavorite ? '★' : '☆')),
             h('select', {
               className: 'tbk-select tbk-session-select', disabled: Boolean(sessionBusy),
               value: sessionValue,
@@ -2366,13 +2593,19 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                 if (value === '__legacy__') return
                 const picked = sessionList.find((item) => item.id === value)
                 onUpdate(task.id, { responsibleSessionId: value, responsibleSession: picked ? picked.title : '' })
+                if (value && picked && typeof onRememberSession === 'function') onRememberSession(value)
               },
             },
             h('option', { value: '' }, '未指定（只在任务栏提醒）'),
             legacyName && !matched && sessionValue === '__legacy__' ? h('option', { key: 'legacy', value: '__legacy__' }, legacyName + '（旧记录，请重选）') : null,
             missingAssigned ? h('option', { key: 'missing', value: sessionValue }, (task.responsibleSession || task.responsibleSessionId) + '（不在当前列表）') : null,
-            optionGroups.map((group) => h('optgroup', { key: group.id, label: group.title }, group.items.map((session) => h('option', { key: session.id, value: session.id },
+            favoriteSessions.length ? h('optgroup', { key: '__favorites', label: '★ 收藏' }, favoriteSessions.map((session) => h('option', { key: session.id, value: session.id },
+              (session.running ? '● ' : '○ ') + session.title + (session.blank ? '（空白）' : '')))) : null,
+            recentSessions.length ? h('optgroup', { key: '__recents', label: '最近使用' }, recentSessions.map((session) => h('option', { key: session.id, value: session.id },
+              (session.running ? '● ' : '○ ') + session.title + (session.blank ? '（空白）' : '')))) : null,
+            otherSessionGroups.map((group) => h('optgroup', { key: group.id, label: group.title }, group.items.map((session) => h('option', { key: session.id, value: session.id },
               (session.running ? '● ' : '○ ') + session.title + (session.blank ? '（空白）' : ''))))),
+            normalizedSessionQuery && !filteredSessions.length && !sessionValue ? h('option', { key: 'no-match', value: '__no_match__', disabled: true }, '没有匹配的会话') : null,
             h('option', { key: 'new', value: '__new__' }, sessionBusy ? '正在新建会话…' : '＋ 新建一个会话…'))),
           h('span', { className: 'tbk-quick-progress' }, tr('task.progress') + ' ' + task.progress + '%')),
         usageBlock,
@@ -2465,6 +2698,74 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       prev.scanning === next.scanning && prev.reminding === next.reminding && prev.usage === next.usage &&
       prev.children === next.children && prev.allTasks === next.allTasks)
 
+    // LWW field merge for the rare case where the DSH overlay and the desktop
+    // window edit the same day before their network requests cross. Unchanged
+    // fields from either side stay intact; the field the user just touched in
+    // this window wins when both sides changed it.
+    function tbkMergeRecord(base, local, server) {
+      const b = base && typeof base === 'object' ? base : {}
+      const l = local && typeof local === 'object' ? local : {}
+      const s = server && typeof server === 'object' ? server : {}
+      const out = { ...s }
+      const keys = new Set([...Object.keys(b), ...Object.keys(l), ...Object.keys(s)])
+      for (const key of keys) {
+        const before = JSON.stringify(b[key])
+        if (JSON.stringify(l[key]) === before) continue
+        const onServer = JSON.stringify(s[key])
+        if (onServer === before || onServer === JSON.stringify(l[key])) out[key] = l[key]
+        else out[key] = l[key]
+      }
+      return out
+    }
+
+    function tbkMergeTaskLists(baseList, localList, serverList) {
+      const baseMap = new Map((baseList || []).map((item) => [item.id, item]))
+      const localMap = new Map((localList || []).map((item) => [item.id, item]))
+      const serverMap = new Map((serverList || []).map((item) => [item.id, item]))
+      const result = []
+      for (const remote of serverList || []) {
+        const base = baseMap.get(remote.id)
+        const local = localMap.get(remote.id)
+        if (!local) {
+          if (base && JSON.stringify(base) === JSON.stringify(remote)) continue // local deletion, remote untouched
+          result.push(remote) // remote edit wins over a local deletion
+          continue
+        }
+        result.push(tbkMergeRecord(base, local, remote))
+      }
+      for (const local of localList || []) {
+        if (serverMap.has(local.id)) continue
+        const base = baseMap.get(local.id)
+        if (!base) result.push(local) // newly added locally
+        else if (JSON.stringify(base) !== JSON.stringify(local)) result.push(local) // local edit vs remote delete
+      }
+      return result
+    }
+
+    function tbkMergePlanner3Way(base, local, server) {
+      const baseDays = (base && base.days) || {}
+      const localDays = (local && local.days) || {}
+      const serverDays = (server && server.days) || {}
+      const dates = new Set([...Object.keys(baseDays), ...Object.keys(localDays), ...Object.keys(serverDays)])
+      const days = {}
+      for (const date of dates) {
+        const b = baseDays[date]
+        const l = localDays[date]
+        const s = serverDays[date]
+        if (!l) {
+          if (s && (!b || JSON.stringify(b) !== JSON.stringify(s))) days[date] = s
+          continue
+        }
+        if (!s) {
+          if (!b) days[date] = l
+          continue
+        }
+        const mergedDay = { ...tbkMergeRecord(b && b.day ? b.day : { actual: '', spent: '' }, l.day || {}, s.day || { actual: '', spent: '' }) }
+        days[date] = { ...s, day: mergedDay, tasks: tbkMergeTaskLists(b ? b.tasks : [], l.tasks || [], s.tasks || []) }
+      }
+      return { ...server, activeDate: local.activeDate || server.activeDate, days, revision: server.revision, updatedAt: server.updatedAt }
+    }
+
     function TaskBoard(props) {
       const tr = (key) => t(props && props.t, key)
       const rootRef = useRef(null)
@@ -2476,7 +2777,18 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       const [loadError, setLoadError] = useState('')
       const [saveState, setSaveState] = useState('idle')
       const [saveError, setSaveError] = useState('')
+      const [conflict, setConflict] = useState(null)
+      const lastSyncedRef = useRef(null)
+      const [undoDelete, setUndoDelete] = useState(null)
+      const undoTimerRef = useRef(null)
       const [filter, setFilter] = useState(ALL)
+      const [searchText, setSearchText] = useState('')
+      const [weightFilter, setWeightFilter] = useState(0)
+      const [sessionFilter, setSessionFilter] = useState('')
+      const [quickOpen, setQuickOpen] = useState(false)
+      const [quickText, setQuickText] = useState('')
+      const [quickError, setQuickError] = useState('')
+      const [completedExpanded, setCompletedExpanded] = useState(false)
       const [scale, setScale] = useState(1)
       const [activeGroup, setActiveGroup] = useState('open')
       const [pendingDeleteId, setPendingDeleteId] = useState(null)
@@ -2501,6 +2813,8 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       const [sessionsMeta, setSessionsMeta] = useState({ loading: true, error: '', archivedHidden: 0 })
       const [sessionBusy, setSessionBusy] = useState(null)
       const [sessionNotice, setSessionNotice] = useState('')
+      const [sessionFavorites, setSessionFavorites] = useState([])
+      const [sessionRecents, setSessionRecents] = useState([])
       const [remindingId, setRemindingId] = useState(null)
       const [usage, setUsage] = useState({})
       const [dayOpen, setDayOpen] = useState(false)
@@ -2508,6 +2822,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       const reminderSeenRef = useRef(null)
       const reminderTimerRef = useRef(null)
       const reminderAudioRef = useRef(null)
+      const snoozeBusyRef = useRef(false)
       if (reminderSeenRef.current === null) {
         let stored = []
         try { stored = JSON.parse(window.localStorage.getItem(REMINDER_SEEN_KEY) || '[]') } catch {}
@@ -2553,7 +2868,10 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
 
       function showReminderNotice(event) {
         if (!event || typeof event.id !== 'string' || !mountedRef.current) return
-        if (reminderSeenRef.current.has(event.id)) return
+        if (reminderSeenRef.current.has(event.id)) {
+          setReminderNotice((previous) => previous && previous.id === event.id ? { ...previous, ...event } : previous)
+          return
+        }
         rememberReminder(event.id)
         setReminderNotice({ ...event })
         if (reminderTimerRef.current !== null) clearTimeout(reminderTimerRef.current)
@@ -2568,6 +2886,24 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
         if (!reminder || typeof reminder !== 'object') return
         if (mountedRef.current) setReminderEnabled(reminder.enabled !== false)
         if (Array.isArray(reminder.events)) for (const event of reminder.events) showReminderNotice(event)
+      }
+
+      async function snoozeNotice(minutes) {
+        if (!reminderNotice || !reminderNotice.taskId || snoozeBusyRef.current) return
+        snoozeBusyRef.current = true
+        try {
+          const response = await fetch(REMINDER_API, {
+            method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: 'snooze', taskId: reminderNotice.taskId, minutes: Math.max(1, Math.round(minutes)) }),
+          })
+          let json = null
+          try { json = await response.json() } catch {}
+          if (!response.ok || !json || json.ok !== true) throw new Error((json && json.error) || ('HTTP ' + response.status))
+          dismissReminder()
+          if (mountedRef.current) setSessionNotice('已推迟这条提醒：' + (minutes >= 600 ? '明早' : minutes >= 60 ? Math.round(minutes / 60) + ' 小时后' : Math.round(minutes) + ' 分钟后') + '再响。')
+        } catch (error) {
+          if (mountedRef.current) setSessionNotice('稍后提醒没设成：' + friendly(error, tr('save.network'), tr('save.badResponse')))
+        } finally { snoozeBusyRef.current = false }
       }
 
       async function toggleReminders() {
@@ -2599,6 +2935,13 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
         if (!settings || typeof settings !== 'object') return
         if (typeof settings.autoReport === 'boolean' && mountedRef.current) setAutoReport(settings.autoReport)
         if (typeof settings.autoStart === 'boolean' && mountedRef.current) setAutoStart(settings.autoStart)
+        const sameIds = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, index) => item === b[index])
+        if (Array.isArray(settings.sessionFavorites) && mountedRef.current) {
+          setSessionFavorites((previous) => sameIds(previous, settings.sessionFavorites) ? previous : settings.sessionFavorites)
+        }
+        if (Array.isArray(settings.sessionRecents) && mountedRef.current) {
+          setSessionRecents((previous) => sameIds(previous, settings.sessionRecents) ? previous : settings.sessionRecents)
+        }
         const minutes = Number(settings.doingQuestionMinutes)
         if (!Number.isFinite(minutes) || minutes < 1) return
         const value = Math.min(1440, Math.max(1, Math.round(minutes)))
@@ -2610,6 +2953,39 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       function applyUsagePayload(next) {
         if (!next || typeof next !== 'object' || mountedRef.current === false) return
         setUsage((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next)
+      }
+
+      async function persistSessionPrefs(favorites, recents) {
+        try {
+          const response = await fetch(SETTINGS_API, {
+            method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionFavorites: favorites, sessionRecents: recents }),
+          })
+          let json = null
+          try { json = await response.json() } catch {}
+          if (!response.ok || !json || json.ok !== true) throw new Error((json && json.error) || ('HTTP ' + response.status))
+        } catch (error) {
+          if (mountedRef.current) setSessionNotice('会话偏好没保存成功：' + friendly(error, tr('save.network'), tr('save.badResponse')))
+        }
+      }
+
+      function rememberSession(id) {
+        const value = String(id || '').trim()
+        if (!value || value.startsWith('__')) return
+        const next = [value, ...sessionRecents.filter((item) => item !== value)].slice(0, 12)
+        if (next.length === sessionRecents.length && next.every((item, index) => item === sessionRecents[index])) return
+        setSessionRecents(next)
+        void persistSessionPrefs(sessionFavorites, next)
+      }
+
+      function toggleSessionFavorite(id) {
+        const value = String(id || '').trim()
+        if (!value || value.startsWith('__')) return
+        const next = sessionFavorites.includes(value)
+          ? sessionFavorites.filter((item) => item !== value)
+          : [value, ...sessionFavorites].slice(0, 80)
+        setSessionFavorites(next)
+        void persistSessionPrefs(next, sessionRecents)
       }
 
       async function saveDoingMinutes() {
@@ -2636,6 +3012,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
           applyReminderPayload(json.reminder)
           if (pendingRef.current === null && isPlanner(json.planner)) {
             latestRef.current = json.planner
+            lastSyncedRef.current = json.planner
             setPlanner(json.planner)
             setDateDraft(json.planner.activeDate)
             const active = validDate(json.planner.activeDate)
@@ -2668,6 +3045,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
           applyReminderPayload(json.reminder)
           if (pendingRef.current === null && isPlanner(json.planner)) {
             latestRef.current = json.planner
+            lastSyncedRef.current = json.planner
             setPlanner(json.planner)
             setDateDraft(json.planner.activeDate)
             const active = validDate(json.planner.activeDate)
@@ -2724,6 +3102,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
           const created = json.session
           setSessions((previous) => [created, ...previous.filter((item) => item.id !== created.id)])
           updateTask(task.id, { responsibleSessionId: created.id, responsibleSession: created.title })
+          rememberSession(created.id)
           setSessionNotice('已新建会话「' + created.title + '」，并设为这条任务的负责会话。')
           setSessionsMeta({ loading: false, error: '' })
           void loadSessions()
@@ -2788,6 +3167,8 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
           applySettingsPayload(json.settings)
           applyUsagePayload(json.usage)
           latestRef.current = json.planner
+          lastSyncedRef.current = json.planner
+          setConflict(null)
           pendingRef.current = null
           setPlanner(json.planner)
           setDateDraft(json.planner.activeDate)
@@ -2817,16 +3198,33 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
             const response = await fetch(API, {
               method: 'POST', cache: 'no-store',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ planner: snapshot }),
+              body: JSON.stringify({
+                planner: snapshot,
+                baseRevision: lastSyncedRef.current && Number.isSafeInteger(lastSyncedRef.current.revision)
+                  ? lastSyncedRef.current.revision : (Number(snapshot.revision) || 0),
+              }),
             })
             let json = null
             try { json = await response.json() } catch { throw new Error('__board_bad_response__') }
+            if (response.status === 409 && json && json.code === 'conflict' && isPlanner(json.planner)) {
+              if (pendingRef.current === null) pendingRef.current = snapshot
+              if (mountedRef.current) {
+                setConflict({ server: json.planner })
+                setSaveState('conflict')
+                setSaveError('')
+              }
+              break
+            }
             if (!response.ok || !json || json.ok !== true) {
               throw new Error((json && json.error) || '保存任务栏失败（' + response.status + '）')
             }
             applyReminderPayload(json.reminder)
             applySettingsPayload(json.settings)
             applyUsagePayload(json.usage)
+            if (isPlanner(json.planner)) {
+              lastSyncedRef.current = json.planner
+              if (mountedRef.current) setConflict(null)
+            }
             // The host trims text and applies defaults to blank dates/windows.
             // Show that saved form too, but only when no newer edit is waiting.
             if (pendingRef.current === null && mountedRef.current && isPlanner(json.planner)) {
@@ -2889,6 +3287,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
         setCalendarOpen(false)
         setActiveGroup('open')
         setPendingDeleteId(null)
+        setUndoDelete(null)
         if (dateKey === previous.activeDate) return
         const days = previous.days[dateKey] ? previous.days : { ...previous.days, [dateKey]: makeEmptyBoard(dateKey) }
         commitPlanner({ ...previous, activeDate: dateKey, days })
@@ -2903,7 +3302,37 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
         }
       }
 
+      function mergeConflict() {
+        if (!conflict || !conflict.server) return
+        const local = pendingRef.current || latestRef.current
+        const base = lastSyncedRef.current || conflict.server
+        if (!local) return
+        const merged = tbkMergePlanner3Way(base, local, conflict.server)
+        lastSyncedRef.current = conflict.server
+        latestRef.current = merged
+        pendingRef.current = merged
+        setConflict(null)
+        setPlanner(merged)
+        setSaveState('saving')
+        setSaveError('')
+        if (timerRef.current !== null) clearTimeout(timerRef.current)
+        timerRef.current = setTimeout(() => { timerRef.current = null; void pump() }, 0)
+      }
+
+      function takeServerVersion() {
+        if (!conflict || !conflict.server) return
+        const server = conflict.server
+        lastSyncedRef.current = server
+        latestRef.current = server
+        pendingRef.current = null
+        setConflict(null)
+        setPlanner(server)
+        setSaveState('saved')
+        setSaveError('')
+      }
+
       function retrySave() {
+        if (conflict) { mergeConflict(); return }
         if (pendingRef.current === null) return
         setSaveState('saving')
         setSaveError('')
@@ -2929,7 +3358,11 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
             const result = fetch(API, {
               method: 'POST', cache: 'no-store', keepalive: true,
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ planner: unsaved }),
+              body: JSON.stringify({
+                planner: unsaved,
+                baseRevision: lastSyncedRef.current && Number.isSafeInteger(lastSyncedRef.current.revision)
+                  ? lastSyncedRef.current.revision : (Number(unsaved.revision) || 0),
+              }),
             })
             if (result && typeof result.catch === 'function') result.catch(() => {})
           } catch {}
@@ -2952,7 +3385,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
         if (loading) return undefined
         let disposed = false
         const pull = async () => {
-          if (disposed || document.hidden) return
+          if (disposed) return
           if (pendingRef.current !== null || timerRef.current !== null || inflightRef.current) return
           try {
             const response = await fetch(API, { cache: 'no-store' })
@@ -2969,6 +3402,8 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
             const previous = latestRef.current
             if (!previous || JSON.stringify(previous) === JSON.stringify(json.planner)) return
             latestRef.current = json.planner
+            lastSyncedRef.current = json.planner
+            setConflict(null)
             setPlanner(json.planner)
             setDateDraft(json.planner.activeDate)
             const active = validDate(json.planner.activeDate)
@@ -2977,7 +3412,18 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
           } catch {}
         }
         const pullTimer = setInterval(() => { void pull() }, 2800)
-        return () => { disposed = true; clearInterval(pullTimer) }
+        let events = null
+        try {
+          if (typeof EventSource !== 'undefined') {
+            events = new EventSource(EVENTS_API)
+            events.addEventListener('board', () => { void pull() })
+          }
+        } catch {}
+        return () => {
+          disposed = true
+          clearInterval(pullTimer)
+          try { if (events) events.close() } catch {}
+        }
       }, [loading])
 
       const windows = useMemo(() => {
@@ -2993,13 +3439,20 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       const tasks = board ? board.tasks : []
 
       function updateTask(id, patch) {
-        mutate((previous) => {
-          const tasks = previous.tasks.map((task) => {
+        mutatePlanner((planner) => {
+          const dateKey = planner.activeDate
+          const current = planner.days[dateKey]
+          if (!current) return planner
+          let repeatSource = null
+          const tasks = current.tasks.map((task) => {
             if (task.id !== id) return task
             const updated = { ...task, ...patch }
             if (patch && patch.status === 'done' && task.status !== 'done' && autoReportRef.current) {
-              updated.report = composeCompletionReport(updated, latestRef.current ? latestRef.current.activeDate : task.queryDate || '')
+              updated.report = composeCompletionReport(updated, dateKey)
               updated.reportAt = Date.now()
+            }
+            if (patch && patch.status === 'done' && task.status !== 'done' && (updated.repeat === 'daily' || updated.repeat === 'weekly')) {
+              repeatSource = { task: updated, dateKey }
             }
             return updated
           })
@@ -3011,22 +3464,69 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
               if (parent.status === 'done') { parent.status = 'open'; parent.doingSince = null }
             }
           }
-          return { ...previous, tasks }
+          const days = { ...planner.days, [dateKey]: { ...current, tasks } }
+          if (repeatSource) {
+            const nextKey = tbkNextRepeatKey(repeatSource.dateKey, repeatSource.task)
+            if (nextKey && nextKey !== repeatSource.dateKey) {
+              const nextDay = days[nextKey] || makeEmptyBoard(nextKey)
+              const existing = new Set(nextDay.tasks.map((item) => item.id))
+              if (!nextDay.tasks.some((item) => item.repeatFromId === repeatSource.task.id && item.repeat === repeatSource.task.repeat)) {
+                const nextId = newTaskId([...existing])
+                nextDay.tasks = [...nextDay.tasks, {
+                  id: nextId, index: nextTaskIndex(nextDay.tasks), time: repeatSource.task.time, title: repeatSource.task.title,
+                  content: repeatSource.task.content, status: 'open', progress: 0, weight: weightOf(repeatSource.task),
+                  report: '', reportAt: null, result: '', userNote: '', keanNote: '',
+                  displayWindow: windowOf(repeatSource.task), responsibleSession: repeatSource.task.responsibleSession || '',
+                  responsibleSessionId: repeatSource.task.responsibleSessionId || '', isBig: false, parentId: '', collapsed: false,
+                  repeat: repeatSource.task.repeat, repeatWeekday: repeatSource.task.repeatWeekday === undefined ? null : repeatSource.task.repeatWeekday,
+                  repeatFromId: repeatSource.task.id,
+                }]
+                days[nextKey] = nextDay
+              }
+            }
+          }
+          return { ...planner, days }
         })
       }
 
       function removeTask(id) {
+        const snapshot = latestRef.current
+        const currentBoard = snapshot ? snapshot.days[snapshot.activeDate] : null
+        if (!currentBoard) return
+        const doomed = new Set([id])
+        let grew = true
+        while (grew) {
+          grew = false
+          for (const task of currentBoard.tasks) {
+            if (task.parentId && doomed.has(task.parentId) && !doomed.has(task.id)) { doomed.add(task.id); grew = true }
+          }
+        }
+        const removed = currentBoard.tasks.filter((task) => doomed.has(task.id)).map((task) => ({ ...task }))
+        if (!removed.length) return
         setPendingDeleteId(null)
         mutate((previous) => {
-          const doomed = new Set([id])
-          let grew = true
-          while (grew) {
-            grew = false
-            for (const task of previous.tasks) {
-              if (task.parentId && doomed.has(task.parentId) && !doomed.has(task.id)) { doomed.add(task.id); grew = true }
-            }
-          }
           return { ...previous, tasks: previous.tasks.filter((task) => !doomed.has(task.id)) }
+        })
+        const label = (removed[0].title || '').trim() || ('#' + removed[0].index)
+        setUndoDelete({ dateKey: snapshot.activeDate, tasks: removed, label })
+        if (undoTimerRef.current !== null) clearTimeout(undoTimerRef.current)
+        undoTimerRef.current = setTimeout(() => {
+          undoTimerRef.current = null
+          if (mountedRef.current) setUndoDelete(null)
+        }, 12000)
+      }
+
+      function undoLastDelete() {
+        if (!undoDelete) return
+        const snapshot = undoDelete
+        setUndoDelete(null)
+        if (undoTimerRef.current !== null) { clearTimeout(undoTimerRef.current); undoTimerRef.current = null }
+        mutatePlanner((previous) => {
+          const current = previous.days[snapshot.dateKey] || makeEmptyBoard(snapshot.dateKey)
+          const existing = new Set(current.tasks.map((task) => task.id))
+          const restoring = snapshot.tasks.filter((task) => !existing.has(task.id))
+          if (!restoring.length) return previous
+          return { ...previous, days: { ...previous.days, [snapshot.dateKey]: { ...current, tasks: [...current.tasks, ...restoring] } } }
         })
       }
 
@@ -3075,6 +3575,44 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       function addBigTask() { addTask({ isBig: true }) }
       function addSubtask(parentId) { addTask({ parentId }) }
 
+      function copyTask(id) {
+        const previous = latestRef.current
+        const current = previous ? previous.days[previous.activeDate] : null
+        if (!current) return
+        const source = current.tasks.find((task) => task.id === id)
+        if (!source) return
+        const nextId = newTaskId(current.tasks.map((task) => task.id))
+        const copy = {
+          ...source, id: nextId, index: nextTaskIndex(current.tasks), title: (source.title || '').trim() ? source.title + '（副本）' : '',
+          status: 'open', progress: 0, result: '', report: '', reportAt: null, keanNote: '', userNote: '',
+          doingSince: null, usageBaseline: null, repeatFromId: '',
+        }
+        setActiveGroup('open')
+        mutate((before) => ({ ...before, tasks: [...before.tasks, copy] }))
+      }
+
+      function addQuickTask() {
+        const parsed = tbkParseQuick(quickText, activeDate)
+        if (!parsed.ok) { setQuickError(parsed.error); return }
+        const previous = latestRef.current
+        if (!previous) return
+        const targetKey = parsed.dateKey
+        const targetDay = previous.days[targetKey] || makeEmptyBoard(targetKey)
+        const nextId = newTaskId(targetDay.tasks.map((task) => task.id))
+        const task = {
+          id: nextId, index: nextTaskIndex(targetDay.tasks), time: parsed.time, title: parsed.title, content: parsed.content,
+          status: 'open', progress: 0, weight: parsed.weight, report: '', reportAt: null,
+          result: '', userNote: '', keanNote: '', displayWindow: filter === ALL ? DEFAULT_WINDOW : filter,
+          responsibleSession: '', responsibleSessionId: '', isBig: false, parentId: '', collapsed: false,
+          repeat: parsed.repeat, repeatWeekday: parsed.repeatWeekday, repeatFromId: '',
+        }
+        setActiveGroup('open')
+        setQuickOpen(false)
+        setQuickText('')
+        setQuickError('')
+        commitPlanner({ ...previous, activeDate: targetKey, days: { ...previous.days, [targetKey]: { ...targetDay, tasks: [...targetDay.tasks, task] } } })
+      }
+
       function changeScale(direction) {
         if (direction === 'reset') { setScale(1); return }
         setScale((current) => {
@@ -3111,7 +3649,24 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       }
 
       const weekday = weekdayKey(dateDraft)
-      const visibleTasks = tasks.filter((task) => filter === ALL || windowOf(task) === filter)
+      const searchNeedle = searchText.trim().toLowerCase()
+      const sessionChoices = []
+      const sessionChoiceIds = new Set()
+      for (const task of tasks) {
+        if (!task.responsibleSessionId || sessionChoiceIds.has(task.responsibleSessionId)) continue
+        sessionChoiceIds.add(task.responsibleSessionId)
+        const known = sessions.find((session) => session.id === task.responsibleSessionId)
+        sessionChoices.push({ id: task.responsibleSessionId, label: (known && known.title) || task.responsibleSession || '已绑定会话' })
+      }
+      const sessionFilterLabel = (id) => {
+        if (id === '__none__') return '未指定'
+        const choice = sessionChoices.find((item) => item.id === id)
+        return choice ? choice.label : '已绑定会话'
+      }
+      const visibleTasks = tasks.filter((task) => (filter === ALL || windowOf(task) === filter) &&
+        (!weightFilter || weightOf(task) === weightFilter) &&
+        (!sessionFilter || (sessionFilter === '__none__' ? !task.responsibleSessionId : task.responsibleSessionId === sessionFilter)) &&
+        (!searchNeedle || [task.title, task.content, task.result, task.keanNote, task.userNote, '#' + task.index, task.responsibleSession, weightLabel(task.weight), tbkRepeatLabel(task)].join(' ').toLowerCase().includes(searchNeedle)))
       const visibleById = new Map(visibleTasks.map((task) => [task.id, task]))
       const childrenByParent = new Map()
       for (const task of visibleTasks) {
@@ -3125,11 +3680,32 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
         tasks: rootTasks.filter((task) => statusOf(task) === group.key),
       }))
       const counts = {}
-      for (const group of groups) counts[group.key] = group.tasks.length
+      for (const group of GROUPS) counts[group.key] = 0
+      for (const task of visibleTasks) {
+        const key = statusOf(task)
+        if (Object.prototype.hasOwnProperty.call(counts, key)) counts[key] += 1
+      }
       const active = groups.find((group) => group.key === activeGroup) || groups[1]
+      const hasStatusDeep = (task, key) => {
+        if (statusOf(task) === key) return true
+        return (childrenByParent.get(task.id) || []).some((child) => hasStatusDeep(child, key))
+      }
+      // Every task belongs to the tab of its own status. A big task that has
+      // matching descendants also appears as their container in that tab, so
+      // a finished subtask is visible in 已完成 even while its parent is open.
+      const activeTasks = rootTasks.filter((root) => hasStatusDeep(root, active.key))
+      const foldedCompleted = active.key === 'done' && !completedExpanded && activeTasks.length > 3
+      const shownTasks = foldedCompleted ? activeTasks.slice(0, 3) : activeTasks
 
       let saveLine = null
-      if (saveState === 'saving') {
+      if (saveState === 'conflict') {
+        saveLine = [
+          h('span', { key: 'dot', className: 'tbk-save-dot', 'aria-hidden': true }),
+          h('span', { key: 'label', className: 'tbk-save-message' }, '另一个窗口先更新了'),
+          h('button', { key: 'merge', type: 'button', className: 'tbk-retry-link', onClick: mergeConflict }, '合并保存'),
+          h('button', { key: 'take', type: 'button', className: 'tbk-retry-link', onClick: takeServerVersion }, '用对方版本'),
+        ]
+      } else if (saveState === 'saving') {
         saveLine = [
           h('span', { key: 'dot', className: 'tbk-save-dot', 'aria-hidden': true }),
           h('span', { key: 'text', className: 'tbk-save-message' }, tr('save.saving')),
@@ -3149,6 +3725,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       }
 
       const filterValues = [ALL, ...windows]
+      const quickPreview = quickText.trim() ? tbkParseQuick(quickText, activeDate) : null
       const totalLabel = tr('summary.totalPrefix')
         ? tr('summary.totalPrefix') + ' ' + tasks.length + ' ' + tr('summary.totalSuffix')
         : tasks.length + ' ' + tr('summary.totalSuffix')
@@ -3162,8 +3739,24 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
             h('span', { className: 'tbk-reminder-mark', 'aria-hidden': true }, '⏰'),
             h('div', { className: 'tbk-reminder-body' },
               h('div', { className: 'tbk-reminder-head' },
-                (reminderNotice.time ? reminderNotice.time + ' · ' : '') + (reminderNotice.title || '到点提醒')),
-              reminderNotice.content ? h('div', { className: 'tbk-reminder-text' }, reminderNotice.content) : null),
+                (reminderNotice.time ? reminderNotice.time + ' · ' : '') + (reminderNotice.title || '到点提醒') +
+                (reminderNotice.late ? ' · 迟到补发' : '')),
+              reminderNotice.content ? h('div', { className: 'tbk-reminder-text' }, reminderNotice.content) : null,
+              reminderNotice.delivery ? h('div', { className: 'tbk-reminder-delivery' },
+                '负责会话：' + (reminderNotice.delivery.status === 'sent' ? '已送达' :
+                  reminderNotice.delivery.status === 'failed' ? '送达失败' + (Number(reminderNotice.delivery.attempts) < 3 ? '，自动重试中' : '，已重试 3 次') :
+                  reminderNotice.delivery.status === 'queued' ? '已排队' :
+                  reminderNotice.delivery.status === 'local' ? '只在本机提醒（未指定负责会话）' : '正在送达') +
+                (Number(reminderNotice.delivery.attempts) > 0 ? '（第 ' + reminderNotice.delivery.attempts + ' 次）' : '') +
+                (reminderNotice.delivery.error ? ' · ' + reminderNotice.delivery.error : '')) : null,
+              reminderNotice.taskId ? h('div', { className: 'tbk-reminder-actions' },
+                h('button', { type: 'button', className: 'tbk-snooze-btn', onClick: () => { void snoozeNotice(10) } }, '稍后 10 分钟'),
+                h('button', { type: 'button', className: 'tbk-snooze-btn', onClick: () => { void snoozeNotice(60) } }, '1 小时后'),
+                h('button', { type: 'button', className: 'tbk-snooze-btn', onClick: () => {
+                  const now = new Date()
+                  const morning = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 8, 0, 0, 0)
+                  void snoozeNotice(Math.max(1, Math.round((morning.getTime() - now.getTime()) / 60000)))
+                } }, '明早 8 点')) : null),
             h('button', {
               type: 'button', className: 'tbk-reminder-close', title: '知道了，先收起', 'aria-label': '知道了，收起提醒',
               onClick: dismissReminder,
@@ -3243,6 +3836,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                   title: '设置、使用说明和功能介绍',
                   onClick: () => setSettingsOpen((open) => !open),
                 }, settingsOpen ? '⚙ 收起设置' : '⚙ 设置'),
+              h('button', { type: 'button', className: 'tbk-add tbk-quick-toggle', onClick: () => setQuickOpen((open) => !open) }, quickOpen ? '收起快速记' : '⚡ 快速记'),
               h('button', { type: 'button', className: 'tbk-add', onClick: () => addTask() }, '＋ ' + tr('add')),
               h('button', {
                 type: 'button', className: 'tbk-add tbk-add--big', title: '新建一个能挂子任务的大任务',
@@ -3313,6 +3907,28 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                 h('span', { className: 'tbk-cal-legend-dot', 'aria-hidden': true }),
                 h('span', null, tr('calendar.hint'))))
           })() : null,
+          quickOpen ? h('section', { className: 'tbk-quick-card', 'aria-label': '快速记一条任务' },
+            h('div', { className: 'tbk-quick-head' },
+              h('strong', null, '⚡ 快速记一句'),
+              h('span', null, '日期、时间、权重、重复写在一起；确认后才添加')),
+            h('div', { className: 'tbk-template-row' }, QUICK_TEMPLATES.map((tpl) => h('button', {
+              key: tpl.key, type: 'button', className: 'tbk-template-chip',
+              onClick: () => { setQuickText(tpl.text); setQuickError('') },
+            }, tpl.label))),
+            h('input', {
+              type: 'text', className: 'tbk-input tbk-quick-input', value: quickText,
+              placeholder: '例如：明天 10:00 写周报 权重3 每天',
+              'aria-label': '自然语言快速记任务',
+              onChange: (event) => { setQuickText(event.target.value); setQuickError('') },
+              onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); addQuickTask() } },
+            }),
+            quickError ? h('div', { className: 'tbk-quick-error', role: 'alert' }, quickError) : null,
+            quickPreview ? (quickPreview.ok
+              ? h('div', { className: 'tbk-quick-preview' },
+                  h('span', null, '识别结果：' + quickPreview.dateKey + (quickPreview.dateLabel ? '（' + quickPreview.dateLabel + '）' : '') + ' ' + quickPreview.time + ' · ' + quickPreview.title + ' · ' + weightLabel(quickPreview.weight) + ' · ' + tbkRepeatLabel(quickPreview)),
+                  h('button', { type: 'button', className: 'tbk-add tbk-quick-confirm', onClick: addQuickTask }, '确认添加'),
+                  h('button', { type: 'button', className: 'tbk-retry-link', onClick: () => setQuickText('') }, '清空'))
+              : h('div', { className: 'tbk-quick-preview' }, quickPreview.error)) : null) : null,
           h('div', {
             className: 'tbk-save-line tbk-save--' + saveState, role: 'status', 'aria-live': 'polite',
           }, saveLine),
@@ -3322,6 +3938,9 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
               type: 'button', className: 'tbk-reminder-close', title: '知道了', 'aria-label': '知道了，收起这条消息',
               onClick: () => setSessionNotice(''),
             }, '×')) : null,
+          undoDelete ? h('div', { className: 'tbk-session-note tbk-undo-bar', role: 'status' },
+            h('span', null, '已删除「' + undoDelete.label + '」' + (undoDelete.tasks.length > 1 ? '及 ' + (undoDelete.tasks.length - 1) + ' 个子任务' : '')),
+            h('button', { type: 'button', className: 'tbk-retry-link', onClick: undoLastDelete }, '撤销')) : null,
           sessionsMeta.error ? h('div', { className: 'tbk-session-warn', role: 'status' },
             h('span', null, '未读到会话列表：' + sessionsMeta.error + ' '),
             h('button', { type: 'button', className: 'tbk-retry-link', onClick: () => { void loadSessions() } }, '重试')) : null,
@@ -3335,6 +3954,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
               h('h3', null, '使用说明'),
               h('ol', { className: 'tbk-settings-list' },
                 h('li', null, '点「＋ 新增任务」记一件事；卡片上直接改索引、时间、状态、任务名、权重、负责会话和进度，显示窗口在「详情」里。'),
+                h('li', null, '点「⚡ 快速记」可以用一句自然语言记任务（日期、时间、权重、重复），也能用模板套一下；看清识别结果并点「确认添加」后才写入。任务卡上可选「每天 / 每周」重复和「⧉ 复制任务」；重复任务标为已完成时，自动在对应下一天/下一周生成副本。'),
                 h('li', null, '点状态格在「已完成 / 未完成 / 任务进行中 / 任务有疑问」间移动；进行中超过设置分钟数会自动归到「任务有疑问」。'),
                 h('li', null, '每件事可选权重：1级 简单做完就行、2级 需要认真做完、3级 需要持续跟进、4级 优先级较高·持续跟进、5级 最高优先级·持续跟进。'),
                 h('li', null, '展开「详情 · 内容 / 进度 / 备注」可写内容、结果和两栏备注；点「🗑」再确认可删掉一条。'),
@@ -3352,7 +3972,8 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                 h('li', null, '日历与按天记录：每天的任务各自保存，还可记下今天实际干了什么、花了多少钱。'),
                 h('li', null, '每任务独立用量与花费：卡片上显示这条任务累计的 token 和按 DeepSeek 官方价估算的人民币；只计「任务进行中」期间负责会话的新增模型用量，停止后就结算冻结，进行中实时更新。悬停可看未缓存输入、缓存命中、输出等明细；预估不是账单。'),
                 h('li', null, '大任务与子任务：大任务可以收起 / 展开，下面显示子任务；大任务自己的合计 = 自身 + 子任务用量相加，进度显示子任务完成情况。子任务可以改状态、改上级或删除；删大任务会连同子任务一起删。'),
-                h('li', null, '任务内容可折叠，卡片只留关键项；DSH 浮层与独立桌面窗共用同一份数据；桌面任务栏是单实例，重复点不会多开，插件重载时会自动收起旧窗。'))),
+                h('li', null, '任务内容可折叠，卡片只留关键项；DSH 浮层与独立桌面窗共用同一份数据；桌面任务栏是单实例，重复点不会多开，插件重载时会自动收起旧窗。'),
+                h('li', null, '筛选与折叠：按权重或负责会话筛选，搜索标题、内容、备注、索引或负责会话；「已完成」超过 3 个大任务时默认折叠较早的，可展开全部。'))),
             h('section', { className: 'tbk-settings-sec' },
               h('h3', null, '设置'),
               h('div', { className: 'tbk-settings-row' },
@@ -3469,7 +4090,27 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                   title: value === ALL ? tr('filter.all') : (tr('filter.label') + '：' + value),
                   onClick: () => setFilter(value),
                 }, h('span', null, label), h('span', { className: 'tbk-chip-count' }, String(count)))
-              }))),
+              })),
+            h('input', {
+              type: 'search', className: 'tbk-input tbk-search', value: searchText,
+              placeholder: '搜索标题、内容、备注或索引…', 'aria-label': '搜索任务',
+              onChange: (event) => setSearchText(event.target.value),
+            }),
+            h('div', { className: 'tbk-filter-selects' },
+              h('select', {
+                className: 'tbk-input tbk-weight-filter', value: String(weightFilter), 'aria-label': '按权重筛选',
+                onChange: (event) => setWeightFilter(Number(event.target.value)),
+              }, h('option', { value: '0' }, '权重：全部'), WEIGHTS.map((item) => h('option', { key: item.value, value: String(item.value) }, item.label))),
+              h('select', {
+                className: 'tbk-input tbk-session-filter', value: sessionFilter, 'aria-label': '按负责会话筛选',
+                onChange: (event) => setSessionFilter(event.target.value),
+              },
+              h('option', { value: '' }, '负责会话：全部'),
+              sessionChoices.map((item) => h('option', { key: item.id, value: item.id }, item.label)),
+              h('option', { value: '__none__' }, '负责会话：未指定'))),
+            (weightFilter || sessionFilter || searchText) ? h('div', { className: 'tbk-filter-active' },
+              '筛选中：' + visibleTasks.length + ' / ' + tasks.length + ' 条',
+              h('button', { type: 'button', className: 'tbk-retry-link', onClick: () => { setWeightFilter(0); setSessionFilter(''); setSearchText('') } }, '清除筛选')) : null),
           (tasks.length === 0 && active.key !== 'doing')
             ? h('div', { className: 'tbk-empty-state' },
                 h(TaskGlyph, { size: '2.1em', className: 'tbk-brand-icon' }),
@@ -3484,7 +4125,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                     h('div', { className: 'tbk-group-head' },
                       h('span', { className: 'tbk-group-dot tbk-tone-' + active.tone, 'aria-hidden': true }),
                       h('h2', { className: 'tbk-group-title' }, tr('group.' + active.key)),
-                      h('span', { className: 'tbk-group-count' }, String(active.tasks.length)),
+                      h('span', { className: 'tbk-group-count' }, String(counts[active.key])),
                       h('span', { className: 'tbk-group-rule', 'aria-hidden': true })),
                     active.key === 'doing' ? h('div', { className: 'tbk-doing-box' },
                       h('label', { className: 'tbk-doing-label', htmlFor: 'tbk-doing-minutes' }, tr('doing.rulePrefix')),
@@ -3502,15 +4143,18 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                       }, doingSaving ? tr('doing.saving') : tr('doing.save')),
                       doingError ? h('div', { className: 'tbk-doing-error', role: 'alert' }, doingError) : null
                     ) : null,
-                    active.tasks.length === 0
+                    counts[active.key] === 0
                       ? h('div', { className: 'tbk-group-empty' },
                           visibleTasks.length === 0 && tasks.length > 0 ? tr('empty.filtered') : tr('group.empty'))
-                      : active.tasks.map((rootTask) => {
-                          const renderNode = (task) => {
+                      : [...shownTasks.map((rootTask) => {
+                          const renderNode = (task, mode) => {
                             const kids = childrenByParent.get(task.id) || NO_CHILDREN
+                            const shownKids = task.collapsed
+                              ? NO_CHILDREN
+                              : (mode === 'full' ? kids : kids.filter((child) => hasStatusDeep(child, active.key)))
                             const card = h(TaskCard, {
                               key: task.id, task, dateKey: activeDate, tr, onUpdate: updateTask, onRemove: removeTask,
-                              confirming: pendingDeleteId === task.id, onAskRemove: askRemove,
+                              confirming: pendingDeleteId === task.id, onAskRemove: askRemove, onCopy: copyTask,
                               onCancelRemove: () => setPendingDeleteId(null),
                               sessions, sessionBusy: sessionBusy === task.id,
                               onCreateSession: (selected) => { void createSessionFor(selected) },
@@ -3519,18 +4163,24 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                               onRemind: (item) => { void remindNow(item) },
                               reminding: remindingId === task.id,
                               usage, children: kids, allTasks: visibleTasks, onAddSubtask: addSubtask,
+                              sessionFavorites, sessionRecents,
+                              onToggleSessionFavorite: toggleSessionFavorite, onRememberSession: rememberSession,
                             })
-                            if (!kids.length) return card
+                            if (!shownKids.length) return card
                             return h('div', { key: 'branch-' + task.id, className: 'tbk-branch' },
                               card,
                               task.collapsed ? null : h('div', {
                                 className: 'tbk-subtasks', role: 'group',
                                 'aria-label': '「' + ((task.title || '').trim() || tr('task.unnamed')) + '」的子任务',
                                 'data-parent-task': task.id,
-                              }, kids.map((child) => renderNode(child))))
+                              }, shownKids.map((child) => renderNode(child, mode === 'full' ? 'full' : (statusOf(child) === active.key ? 'full' : 'filter')))))
                           }
-                          return renderNode(rootTask)
-                        })))))
+                          return renderNode(rootTask, statusOf(rootTask) === active.key ? 'full' : 'filter')
+                        }), active.key === 'done' && activeTasks.length > 3
+                          ? h('div', { key: 'tbk-done-fold', className: 'tbk-fold-bar' },
+                              h('button', { type: 'button', className: 'tbk-retry-link', onClick: () => setCompletedExpanded((value) => !value) },
+                                foldedCompleted ? '展开全部 ' + activeTasks.length + ' 个已完成的大任务' : '收起较早的已完成任务'))
+                          : null]))))
     }
 
     // Build a small, self-contained host document for the desktop window.
