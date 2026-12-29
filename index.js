@@ -29,6 +29,9 @@ const WEIGHT_MIN = 1
 const WEIGHT_MAX = 5
 const DEFAULT_AUTO_REPORT = true
 const DEFAULT_AUTO_START = true
+const DEFAULT_QUIET_ENABLED = false
+const DEFAULT_QUIET_START = '23:00'
+const DEFAULT_QUIET_END = '07:00'
 const DATE_KEY = /^\d{4}-\d{2}-\d{2}$/
 const DESKTOP_WINDOW_FILES = Object.freeze({
   '': ['window.html', 'text/html; charset=utf-8'],
@@ -858,6 +861,39 @@ export function normalizeSessionPreferenceIds(value, limit = 80) {
   return result
 }
 
+export function normalizeQuietClock(value) {
+  const match = /^([01]?\d|2[0-3])\s*[:：]\s*([0-5]\d)$/.exec(String(value == null ? '' : value).trim())
+  if (!match) return null
+  return `${match[1].padStart(2, '0')}:${match[2]}`
+}
+
+/** True only inside the user's configured quiet window (local clock). */
+export function isQuietTime(now, settings) {
+  if (!settings || settings.quietEnabled !== true) return false
+  const start = normalizeQuietClock(settings.quietStart)
+  const end = normalizeQuietClock(settings.quietEnd)
+  if (!start || !end || start === end) return false
+  const date = new Date(now)
+  const minute = date.getHours() * 60 + date.getMinutes()
+  const startMinute = Number(start.slice(0, 2)) * 60 + Number(start.slice(3))
+  const endMinute = Number(end.slice(0, 2)) * 60 + Number(end.slice(3))
+  return startMinute < endMinute ? minute >= startMinute && minute < endMinute : minute >= startMinute || minute < endMinute
+}
+
+/**
+ * A queued automatic reminder is stale once the task was completed/deleted
+ * or its scheduled time was changed. Thus a retry can never wake a session
+ * for an item that is already done. Manual "remind now" stays intentional.
+ */
+export function reminderEventIsRelevant(planner, event) {
+  if (!event || event.manual) return true
+  const board = planner && planner.days && planner.days[event.dateKey]
+  const task = board && Array.isArray(board.tasks) ? board.tasks.find((item) => item && item.id === event.taskId) : null
+  if (!task || task.status === 'done') return false
+  if (event.snoozed) return true
+  return String(task.time || '').trim() === String(event.time || '').trim()
+}
+
 function loadSettings() {
   const file = settingsFile()
   if (doingSettingsCache.file === file && doingSettingsCache.settings) return doingSettingsCache.settings
@@ -866,6 +902,9 @@ function loadSettings() {
     doingQuestionMinutes: DOING_TIMEOUT_DEFAULT_MINUTES,
     autoReport: DEFAULT_AUTO_REPORT,
     autoStart: DEFAULT_AUTO_START,
+    quietEnabled: DEFAULT_QUIET_ENABLED,
+    quietStart: DEFAULT_QUIET_START,
+    quietEnd: DEFAULT_QUIET_END,
     sessionFavorites: [],
     sessionRecents: [],
   }
@@ -875,6 +914,11 @@ function loadSettings() {
       settings.doingQuestionMinutes = normalizeDoingMinutes(raw.doingQuestionMinutes)
       if (typeof raw.autoReport === 'boolean') settings.autoReport = raw.autoReport
       if (typeof raw.autoStart === 'boolean') settings.autoStart = raw.autoStart
+      if (typeof raw.quietEnabled === 'boolean') settings.quietEnabled = raw.quietEnabled
+      const quietStart = normalizeQuietClock(raw.quietStart)
+      const quietEnd = normalizeQuietClock(raw.quietEnd)
+      if (quietStart) settings.quietStart = quietStart
+      if (quietEnd) settings.quietEnd = quietEnd
       settings.sessionFavorites = normalizeSessionPreferenceIds(raw.sessionFavorites, 80)
       settings.sessionRecents = normalizeSessionPreferenceIds(raw.sessionRecents, 12)
     }
@@ -902,10 +946,16 @@ export function settingsPayload() {
     doingQuestionMinutes: loadSettings().doingQuestionMinutes,
     autoReport: loadSettings().autoReport,
     autoStart: loadSettings().autoStart,
+    quietEnabled: loadSettings().quietEnabled,
+    quietStart: loadSettings().quietStart,
+    quietEnd: loadSettings().quietEnd,
     sessionFavorites: loadSettings().sessionFavorites,
     sessionRecents: loadSettings().sessionRecents,
     defaultAutoReport: DEFAULT_AUTO_REPORT,
     defaultAutoStart: DEFAULT_AUTO_START,
+    defaultQuietEnabled: DEFAULT_QUIET_ENABLED,
+    defaultQuietStart: DEFAULT_QUIET_START,
+    defaultQuietEnd: DEFAULT_QUIET_END,
     doingQuestionDefaultMinutes: DOING_TIMEOUT_DEFAULT_MINUTES,
     doingQuestionMinMinutes: DOING_TIMEOUT_MIN_MINUTES,
     doingQuestionMaxMinutes: DOING_TIMEOUT_MAX_MINUTES,
@@ -963,9 +1013,12 @@ function setSettingsPatch(patch) {
   const hasMinutes = Object.prototype.hasOwnProperty.call(body, 'doingQuestionMinutes')
   const hasAutoReport = Object.prototype.hasOwnProperty.call(body, 'autoReport')
   const hasAutoStart = Object.prototype.hasOwnProperty.call(body, 'autoStart')
+  const hasQuietEnabled = Object.prototype.hasOwnProperty.call(body, 'quietEnabled')
+  const hasQuietStart = Object.prototype.hasOwnProperty.call(body, 'quietStart')
+  const hasQuietEnd = Object.prototype.hasOwnProperty.call(body, 'quietEnd')
   const hasFavorites = Object.prototype.hasOwnProperty.call(body, 'sessionFavorites')
   const hasRecents = Object.prototype.hasOwnProperty.call(body, 'sessionRecents')
-  if (!hasMinutes && !hasAutoReport && !hasAutoStart && !hasFavorites && !hasRecents) {
+  if (!hasMinutes && !hasAutoReport && !hasAutoStart && !hasQuietEnabled && !hasQuietStart && !hasQuietEnd && !hasFavorites && !hasRecents) {
     throw Object.assign(new Error('没有可保存的设置'), { status: 400 })
   }
   const next = { ...loadSettings() }
@@ -981,6 +1034,22 @@ function setSettingsPatch(patch) {
       throw Object.assign(new Error('自启动开关参数不对'), { status: 400 })
     }
     next.autoStart = body.autoStart
+  }
+  if (hasQuietEnabled) {
+    if (typeof body.quietEnabled !== 'boolean') {
+      throw Object.assign(new Error('免打扰开关参数不对'), { status: 400 })
+    }
+    next.quietEnabled = body.quietEnabled
+  }
+  if (hasQuietStart) {
+    const quietStart = normalizeQuietClock(body.quietStart)
+    if (!quietStart) throw Object.assign(new Error('免打扰开始时间要是 HH:MM，例如 23:00'), { status: 400 })
+    next.quietStart = quietStart
+  }
+  if (hasQuietEnd) {
+    const quietEnd = normalizeQuietClock(body.quietEnd)
+    if (!quietEnd) throw Object.assign(new Error('免打扰结束时间要是 HH:MM，例如 07:00'), { status: 400 })
+    next.quietEnd = quietEnd
   }
   if (hasFavorites) {
     if (!Array.isArray(body.sessionFavorites)) {
@@ -1000,6 +1069,7 @@ function setSettingsPatch(patch) {
     throw Object.assign(new Error('设置没有保存成功'), { status: 500 })
   }
   if (hasMinutes) { try { checkReminders() } catch {} }
+  if (hasQuietEnabled || hasQuietStart || hasQuietEnd) { try { checkReminders() } catch {} }
   if (hasAutoStart) {
     if (next.autoStart) {
       if (!desktopWindow) scheduleAutoStartWindow(600)
@@ -1105,8 +1175,15 @@ function pruneReminderEvents(now) {
 
 export function currentReminderPayload(now = Date.now()) {
   const state = loadReminderState()
+  const settings = loadSettings()
   return {
     enabled: state.enabled,
+    quiet: {
+      enabled: settings.quietEnabled,
+      start: settings.quietStart,
+      end: settings.quietEnd,
+      active: isQuietTime(now, settings),
+    },
     events: pruneReminderEvents(now).map((event) => ({ ...event, delivery: state.deliveries[event.id] || event.sessionDelivery || null })),
     deliveries: state.deliveries,
     scheduled: (state.scheduled || []).filter((item) => Number(item.dueAt) > now),
@@ -1139,6 +1216,12 @@ export function checkReminders(now = Date.now()) {
   let state
   try { state = loadReminderState() } catch { return [] }
   if (!state.enabled) return []
+  let settings
+  try { settings = loadSettings() } catch { settings = null }
+  // Quiet hours suppress automatic reminders without marking them as fired.
+  // When the window ends, the normal catch-up window still finds unfinished
+  // tasks that came due during the night (or the user's chosen quiet time).
+  if (isQuietTime(now, settings)) return []
   let planner
   try { planner = loadPlanner() } catch { return [] }
   let events = []
@@ -1155,6 +1238,9 @@ export function checkReminders(now = Date.now()) {
       }
     }
   } catch {}
+  events = events.filter((event) => {
+    try { return reminderEventIsRelevant(planner, event) } catch { return true }
+  })
   const pruned = pruneFiredReminders(state, now)
   if (events.length || pruned) {
     try { saveReminderState(state) } catch {}
@@ -1486,6 +1572,15 @@ function reminderPromptText(event) {
 async function deliverReminderToSession(event, attempt = 1) {
   const sessionId = String(event.responsibleSessionId || '').trim()
   if (!sessionId) return null
+  let relevant = true
+  try { relevant = reminderEventIsRelevant(loadPlanner(), event) } catch {}
+  if (!relevant) {
+    setReminderDelivery(event.id, {
+      status: 'skipped', attempts: attempt, sessionId,
+      error: '任务已完成、已删除或时间已改，已取消这条过时提醒',
+    })
+    return { ok: false, skipped: true, error: 'stale reminder' }
+  }
   const controller = getHostService('sessionController')
   const delivery = {
     sessionId,
@@ -2507,7 +2602,10 @@ export function apply(ctx) {
     serviceCtx = ctx
     try { ensureUsageBaselines(loadPlanner()) } catch {}
     startReminderScheduler()
-    const dispose = ctx.webServer.register({ kind: 'prefix', path: API_PREFIX, handler: createHandler() })
+    // The API mutates local task data, so require the DSH owner session on
+    // every route this plugin registers. The separate desktop-window server
+    // keeps its own unguessable token URL and does not use this route.
+    const dispose = ctx.webServer.register({ kind: 'prefix', path: API_PREFIX, handler: createHandler(), auth: 'required' })
     scheduleAutoStartWindow(4500)
     return () => {
       if (typeof dispose === 'function') dispose()

@@ -96,6 +96,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   width: 64px; height: 28px; padding: 2px 6px; text-align: center;
   border: 1px solid var(--line); border-radius: 7px; background: rgba(5, 17, 33, 0.8); color: var(--ink);
 }
+.time-input {
+  height: 28px; padding: 2px 5px; text-align: center; color-scheme: dark;
+  border: 1px solid var(--line); border-radius: 7px; background: rgba(5, 17, 33, 0.8); color: var(--ink);
+}
 .save-minutes { color: #caeaff; border-color: rgba(99, 184, 255, 0.55); background: rgba(99, 184, 255, 0.14); }
 .settings-hint { margin: 7px 0 0; color: var(--dim); font-size: 11px; }
 .settings-error { margin-top: 4px; color: #ffb4a2; font-size: 11.5px; }

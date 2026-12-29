@@ -1729,6 +1729,13 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
 .tbk-settings-row > span:first-child { flex: 1 1 12em; min-width: 0; }
 .tbk-settings-inline { display: inline-flex; align-items: center; gap: 0.36em; flex-wrap: wrap; }
 .tbk-settings-inline .tbk-doing-input { width: 4em; }
+.tbk-settings-inline .tbk-time-input {
+  width: 5.8em; height: 2.15em; padding: 0.1em 0.4em; text-align: center;
+  border: 1px solid var(--dsw-alias-border-l2); border-radius: 0.55em;
+  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
+  font: inherit; outline: none; color-scheme: dark;
+}
+.tbk-settings-inline .tbk-time-input:focus { border-color: #5cc8ff; }
 .tbk-settings-hint { margin: 0.35em 0 0; color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); font-size: 0.88em; opacity: 0.85; }
 .tbk-doing-box {
   display: flex; flex-wrap: wrap; align-items: center; gap: 0.42em;
@@ -2805,6 +2812,13 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
       const [doingError, setDoingError] = useState('')
       const [autoReport, setAutoReport] = useState(true)
       const [autoStart, setAutoStart] = useState(true)
+      const [quietEnabled, setQuietEnabled] = useState(false)
+      const [quietStart, setQuietStart] = useState('23:00')
+      const [quietEnd, setQuietEnd] = useState('07:00')
+      const [quietDraftStart, setQuietDraftStart] = useState('23:00')
+      const [quietDraftEnd, setQuietDraftEnd] = useState('07:00')
+      const [quietSaving, setQuietSaving] = useState(false)
+      const [quietError, setQuietError] = useState('')
       const [settingBusy, setSettingBusy] = useState('')
       const autoReportRef = useRef(true)
       autoReportRef.current = autoReport
@@ -2935,6 +2949,18 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
         if (!settings || typeof settings !== 'object') return
         if (typeof settings.autoReport === 'boolean' && mountedRef.current) setAutoReport(settings.autoReport)
         if (typeof settings.autoStart === 'boolean' && mountedRef.current) setAutoStart(settings.autoStart)
+        if (mountedRef.current) {
+          if (typeof settings.quietEnabled === 'boolean') setQuietEnabled(settings.quietEnabled)
+          const focusId = typeof document !== 'undefined' && document.activeElement ? document.activeElement.id : ''
+          if (typeof settings.quietStart === 'string') {
+            setQuietStart(settings.quietStart)
+            if (focusId !== 'tbk-quiet-start') setQuietDraftStart(settings.quietStart)
+          }
+          if (typeof settings.quietEnd === 'string') {
+            setQuietEnd(settings.quietEnd)
+            if (focusId !== 'tbk-quiet-end') setQuietDraftEnd(settings.quietEnd)
+          }
+        }
         const sameIds = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, index) => item === b[index])
         if (Array.isArray(settings.sessionFavorites) && mountedRef.current) {
           setSessionFavorites((previous) => sameIds(previous, settings.sessionFavorites) ? previous : settings.sessionFavorites)
@@ -3024,6 +3050,39 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
           if (mountedRef.current) setDoingError(friendly(error, tr('doing.error'), tr('save.badResponse')))
         } finally {
           if (mountedRef.current) setDoingSaving(false)
+        }
+      }
+
+      async function saveQuietHours() {
+        const start = String(quietDraftStart || '').trim()
+        const end = String(quietDraftEnd || '').trim()
+        const clock = /^([01]\d|2[0-3]):[0-5]\d$/
+        if (!clock.test(start) || !clock.test(end)) {
+          setQuietError('请把起止时间填成 HH:MM，例如 23:00 和 07:00。')
+          return
+        }
+        if (start === end) {
+          setQuietError('开始和结束时间不能相同；要关掉免打扰请用上面的开关。')
+          return
+        }
+        setQuietSaving(true)
+        setQuietError('')
+        try {
+          const response = await fetch(SETTINGS_API, {
+            method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ quietStart: start, quietEnd: end }),
+          })
+          let json = null
+          try { json = await response.json() } catch {}
+          if (!response.ok || !json || json.ok !== true) throw new Error((json && json.error) || ('设置没保存成功（' + response.status + '）'))
+          if (!mountedRef.current) return
+          applySettingsPayload(json.settings)
+          applyReminderPayload(json.reminder)
+          setSessionNotice('免打扰时段已保存：' + start + ' → ' + end + '。这段时间里的自动提醒先不响，结束后会补上。')
+        } catch (error) {
+          if (mountedRef.current) setQuietError('保存失败：' + friendly(error, tr('save.network'), tr('save.badResponse')))
+        } finally {
+          if (mountedRef.current) setQuietSaving(false)
         }
       }
 
@@ -3960,6 +4019,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                 h('li', null, '展开「详情 · 内容 / 进度 / 备注」可写内容、结果和两栏备注；点「🗑」再确认可删掉一条。'),
                 h('li', null, '任务标为「已完成」时，如果设置里开着自动生成报告，就会写一份完成报告；关掉后可在详情里点「生成报告」，报告也能自己改。'),
                 h('li', null, '「负责会话」选好后，到点或点卡片上的「⏰ 提醒」都会把提醒发给那个会话；没指定就只在任务栏弹提醒。'),
+                h('li', null, '设置里的「免打扰时段」打开后，这段时间内到点的自动提醒先不响（不弹提醒条、不发系统通知，也不叫醒负责会话）；时段结束后会补发仍未完成的任务。手动点卡片上的「⏰ 提醒」不受免打扰限制。'),
                 h('li', null, '每条任务单独计量：绑定负责会话后，只在它处于「任务进行中」的期间累计该会话新增的 token 与估算人民币；移出进行中时结算并冻结，再次开始就另起一段接着累加。未开始过的任务不算用量，不会再让同一个会话里的任务显示成同一个数。'),
                 h('li', null, '大任务 / 子任务：点「＋ 大任务」建一个可收起展开的容器，在它卡片上点「＋ 子任务」往下面挂条目；大任务卡片会汇总下面所有子任务的进度与用量，子任务也能用「详情」里的「上级大任务」换位置。只支持一层。'),
                 h('li', null, '「日历」按天切换；「弹到桌面」开独立小窗（只能开一个：已经开着时再点会叫回那一个，不重复开）；「A− / A+」缩放；「缩成球」收起。改动自动保存，两扇窗约 3 秒同步。'))),
@@ -3967,7 +4027,7 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
               h('h3', null, '功能介绍'),
               h('ul', { className: 'tbk-settings-list' },
                 h('li', null, '四种状态：已完成、未完成、任务进行中、任务有疑问；进行中超时自动转疑问。'),
-                h('li', null, '到点提醒与手动提醒：弹出提醒条并响提示音；负责会话会真的收到一条任务提醒。'),
+                h('li', null, '到点提醒与手动提醒：弹出提醒条并响提示音；负责会话会真的收到一条任务提醒。可在设置里开「免打扰时段」让自动提醒在你休息时不响；自动提醒在真正送达前还会再核对一次任务，已完成或已改期的不会旧事重提。'),
                 h('li', null, '会话选择：自动列出 DSH 会话，按侧栏工作区分组、隐藏已归档；可手动扫描，也可在看板里新建会话。'),
                 h('li', null, '日历与按天记录：每天的任务各自保存，还可记下今天实际干了什么、花了多少钱。'),
                 h('li', null, '每任务独立用量与花费：卡片上显示这条任务累计的 token 和按 DeepSeek 官方价估算的人民币；只计「任务进行中」期间负责会话的新增模型用量，停止后就结算冻结，进行中实时更新。悬停可看未缓存输入、缓存命中、输出等明细；预估不是账单。'),
@@ -4001,6 +4061,32 @@ const REMINDER_SEEN_KEY = 'today-taskboard-reminder-seen-v1'
                     void updateSettingFlag('autoStart', !autoStart, autoStart ? '已关闭自启动：以后 DSH 启动不再自动弹窗' : '已开启自启动：下次 DSH 启动后会自动弹出桌面小窗')
                   },
                 }, settingBusy === 'autoStart' ? '保存中…' : (autoStart ? '已开启' : '已关闭'))),
+              h('div', { className: 'tbk-settings-row' },
+                h('span', null, '🌙 免打扰时段（这段时间里的自动提醒先不响，结束后补上）' + (quietEnabled ? ' · 当前时段 ' + quietStart + ' → ' + quietEnd : '')),
+                h('button', {
+                  type: 'button', className: 'tbk-popbtn tbk-reminder-toggle' + (quietEnabled ? ' is-on' : ''),
+                  'aria-pressed': quietEnabled ? 'true' : 'false', disabled: settingBusy === 'quietEnabled',
+                  onClick: () => {
+                    void updateSettingFlag('quietEnabled', !quietEnabled, quietEnabled ? '已关闭免打扰时段' : '已开启免打扰时段：这段时间里的自动提醒先不响，结束后补上')
+                  },
+                }, settingBusy === 'quietEnabled' ? '保存中…' : (quietEnabled ? '已开启' : '已关闭'))),
+              h('div', { className: 'tbk-settings-row' },
+                h('label', null, '免打扰起止时间（跨午夜也行，例如 23:00 → 07:00）'),
+                h('span', { className: 'tbk-settings-inline' },
+                  h('input', {
+                    id: 'tbk-quiet-start', type: 'time', className: 'tbk-time-input', 'aria-label': '免打扰开始时间',
+                    value: quietDraftStart, onChange: (event) => setQuietDraftStart(event.target.value),
+                  }),
+                  h('span', null, '→'),
+                  h('input', {
+                    id: 'tbk-quiet-end', type: 'time', className: 'tbk-time-input', 'aria-label': '免打扰结束时间',
+                    value: quietDraftEnd, onChange: (event) => setQuietDraftEnd(event.target.value),
+                  }),
+                  h('button', {
+                    type: 'button', className: 'tbk-doing-save', disabled: quietSaving,
+                    onClick: () => { void saveQuietHours() },
+                  }, quietSaving ? '保存中…' : '保存时段'))),
+              quietError ? h('div', { className: 'tbk-doing-error', role: 'alert' }, quietError) : null,
               h('div', { className: 'tbk-settings-row' },
                 h('label', { htmlFor: 'tbk-settings-doing' }, '进行中超过多少分钟自动转「任务有疑问」'),
                 h('span', { className: 'tbk-settings-inline' },

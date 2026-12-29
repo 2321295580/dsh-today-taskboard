@@ -256,6 +256,11 @@
     doingError: '',
     autoReport: true,
     autoStart: true,
+    quietEnabled: false,
+    quietStart: '23:00',
+    quietEnd: '07:00',
+    quietSaving: false,
+    quietError: '',
     settingBusy: '',
     reminderSeen: new Set(),
     reminderDismissTimer: null,
@@ -434,6 +439,24 @@
       autoStartButton.setAttribute('aria-pressed', state.autoStart ? 'true' : 'false')
       autoStartButton.disabled = state.settingBusy === 'autoStart'
     }
+    const quietButton = $('settingsQuietEnabled')
+    if (quietButton) {
+      quietButton.textContent = state.settingBusy === 'quietEnabled' ? '保存中…' : (state.quietEnabled ? '已开启' : '已关闭')
+      quietButton.setAttribute('aria-pressed', state.quietEnabled ? 'true' : 'false')
+      quietButton.disabled = state.settingBusy === 'quietEnabled'
+      quietButton.classList.toggle('is-on', state.quietEnabled)
+    }
+    const quietStartInput = $('settingsQuietStart')
+    if (quietStartInput && document.activeElement !== quietStartInput) quietStartInput.value = state.quietStart
+    const quietEndInput = $('settingsQuietEnd')
+    if (quietEndInput && document.activeElement !== quietEndInput) quietEndInput.value = state.quietEnd
+    const quietSave = $('settingsQuietSave')
+    if (quietSave) quietSave.disabled = state.quietSaving
+    const quietError = $('settingsQuietError')
+    if (quietError) {
+      quietError.textContent = state.quietError || ''
+      quietError.hidden = !state.quietError
+    }
   }
 
   function toggleSettingsPanel(open) {
@@ -542,6 +565,9 @@
     }
     if (typeof settings.autoReport === 'boolean') state.autoReport = settings.autoReport
     if (typeof settings.autoStart === 'boolean') state.autoStart = settings.autoStart
+    if (typeof settings.quietEnabled === 'boolean') state.quietEnabled = settings.quietEnabled
+    if (typeof settings.quietStart === 'string') state.quietStart = settings.quietStart
+    if (typeof settings.quietEnd === 'string') state.quietEnd = settings.quietEnd
     syncSettingsPanel()
     const minutes = Number(settings.doingQuestionMinutes)
     if (Number.isFinite(minutes) && minutes >= 1 && minutes <= 1440) {
@@ -665,6 +691,48 @@
       state.reminderEnabled = !next
       updateReminderToggle()
       showToast('提醒开关没改成：' + shortError(error))
+    }
+  }
+
+  async function saveQuietHours() {
+    if (state.quietSaving) return
+    const start = String(($('settingsQuietStart') && $('settingsQuietStart').value) || '').trim()
+    const end = String(($('settingsQuietEnd') && $('settingsQuietEnd').value) || '').trim()
+    const clock = /^([01]\d|2[0-3]):[0-5]\d$/
+    if (!clock.test(start) || !clock.test(end)) {
+      state.quietError = '请把起止时间填成 HH:MM，例如 23:00 和 07:00。'
+      syncSettingsPanel()
+      return
+    }
+    if (start === end) {
+      state.quietError = '开始和结束时间不能相同；要关掉免打扰请用上面的开关。'
+      syncSettingsPanel()
+      return
+    }
+    state.quietSaving = true
+    state.quietError = ''
+    syncSettingsPanel()
+    try {
+      const response = await fetch('settings', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ quietStart: start, quietEnd: end }),
+      })
+      let data = null
+      try { data = await response.json() } catch {}
+      if (!response.ok || !data || data.ok !== true) throw new Error((data && data.error) || ('HTTP ' + response.status))
+      state.quietSaving = false
+      applySettingsPayload(data.settings)
+      applyReminderPayload(data.reminder)
+      if (data.planner && data.planner.days && typeof data.planner.days === 'object' &&
+          JSON.stringify(data.planner) !== JSON.stringify(state.planner)) {
+        applyPlanner(data.planner, false)
+      }
+      render(false)
+      showToast('免打扰时段已保存：' + start + ' → ' + end + '。这段时间里的自动提醒先不响，结束后会补上。')
+    } catch (error) {
+      state.quietSaving = false
+      state.quietError = '保存失败：' + shortError(error)
+      syncSettingsPanel()
     }
   }
 
@@ -1959,6 +2027,12 @@
   $('settingsAutoStart').addEventListener('click', () => {
     void updateSettingFlag('autoStart', !state.autoStart, state.autoStart ? '已关闭自启动：以后 DSH 启动不再自动弹窗' : '已开启自启动：下次 DSH 启动后会自动弹出桌面小窗')
   })
+  if ($('settingsQuietEnabled')) $('settingsQuietEnabled').addEventListener('click', () => {
+    void updateSettingFlag('quietEnabled', !state.quietEnabled, state.quietEnabled ? '已关闭免打扰时段' : '已开启免打扰时段：这段时间里的自动提醒先不响，结束后补上')
+  })
+  if ($('settingsQuietSave')) $('settingsQuietSave').addEventListener('click', () => { void saveQuietHours() })
+  if ($('settingsQuietStart')) $('settingsQuietStart').addEventListener('input', (event) => { state.quietStart = event.target.value })
+  if ($('settingsQuietEnd')) $('settingsQuietEnd').addEventListener('input', (event) => { state.quietEnd = event.target.value })
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       const panel = $('settingsPanel')

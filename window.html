@@ -38,6 +38,7 @@
           <li>展开「详情 · 内容 / 进度 / 备注」可写内容、结果和两栏备注；点「🗑」再确认可删掉一条。大任务卡片上有「＋ 子任务」和「▾ 收起 / ▸ 展开」，子任务可在「详情」的「上级大任务」里换位置；删大任务会连同子任务一起删。</li>
           <li>标为「已完成」时，如果设置里开着自动生成报告，就会写一份完成报告；关掉后可在卡片里点「生成报告」，报告也能自己改。</li>
           <li>「负责会话」选好后，到点或点卡片上的「⏰ 提醒」都会把提醒发给那个会话；没指定就只在任务栏弹提醒。</li>
+          <li>设置里的「免打扰时段」打开后，这段时间内到点的自动提醒先不响（不弹提醒条、不发系统通知，也不叫醒负责会话）；时段结束后会补发仍未完成的任务。手动点卡片上的「⏰ 提醒」不受免打扰限制。</li>
           <li>每条任务单独计量：绑定负责会话后，只在它处于「任务进行中」的期间累计该会话新增的 token 与估算人民币；移出进行中时结算并冻结，再次开始就另起一段接着累加。没开始过的任务不算用量，不会再让同一个会话里的任务显示成同一个数。</li>
           <li>大任务卡片会汇总下面所有子任务的进度与用量；子任务可独立改状态、内容、进度、备注。</li>
           <li>「日历」按天切换；「弹到桌面」开独立小窗（只能开一个：已经开着时再点会叫回那一个，不重复开）；「A− / A+」缩放；「缩成球」收起。改动自动保存，两扇窗约 3 秒同步。</li>
@@ -47,7 +48,7 @@
         <h3>功能介绍</h3>
         <ul class="settings-list">
           <li>四种状态：已完成、未完成、任务进行中、任务有疑问；进行中超时自动转疑问。</li>
-          <li>到点提醒与手动提醒：弹出提醒条并响提示音；负责会话会真的收到一条任务提醒。</li>
+          <li>到点提醒与手动提醒：弹出提醒条并响提示音；负责会话会真的收到一条任务提醒。可在设置里开「免打扰时段」让自动提醒在你休息时不响；自动提醒在真正送达前还会再核对一次任务，已完成或已改期的不会旧事重提。</li>
           <li>会话选择：自动列出 DSH 会话，按侧栏工作区分组、隐藏已归档；可手动扫描，也可在看板里新建会话。</li>
           <li>日历与按天记录：每天的任务各自保存，还可记下今天实际干了什么、花了多少钱。</li>
           <li>权重、完成报告和自启动：权重 1–5 级；完成后按需写报告；DSH 启动可自动弹出桌面小窗。</li>
@@ -70,6 +71,20 @@
           <span>🚀 自启动（DSH 启动后自动弹出桌面小窗）</span>
           <button id="settingsAutoStart" class="ghost-btn" type="button" aria-pressed="true">已开启</button>
         </div>
+        <div class="settings-row">
+          <span>🌙 免打扰时段（这段时间里的自动提醒先不响，结束后补上）</span>
+          <button id="settingsQuietEnabled" class="ghost-btn" type="button" aria-pressed="false">已关闭</button>
+        </div>
+        <div class="settings-row">
+          <label for="settingsQuietStart">免打扰起止时间（跨午夜也行）</label>
+          <span class="settings-inline">
+            <input id="settingsQuietStart" class="time-input" type="time" aria-label="免打扰开始时间" value="23:00">
+            <span>→</span>
+            <input id="settingsQuietEnd" class="time-input" type="time" aria-label="免打扰结束时间" value="07:00">
+            <button id="settingsQuietSave" class="ghost-btn" type="button">保存时段</button>
+          </span>
+        </div>
+        <div id="settingsQuietError" class="settings-error" role="alert" hidden></div>
         <div class="settings-row">
           <label for="settingsDoing">进行中超过多少分钟自动转「任务有疑问」</label>
           <span class="settings-inline">
