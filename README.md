@@ -2,12 +2,12 @@
 
 一款给 **DeepSeek Harness（DSH）** 用的每日任务栏插件。它浮在 DSH 界面上（不占右侧栏），也可以弹成独立桌面小窗自由拖动；带月历、每日实录、提醒、负责会话、大任务/子任务、权重、完成报告，以及每条任务独立计量的 token 与花费估算。所有数据只保存在本机。
 
-> 当前版本：v1.16.0 · 在 Windows / DSH Desktop 上开发和测试。
+> 当前版本：v1.17.0 · 兼容 DSH Desktop 0.4.0-rc.2+ · 在 Windows 上开发和测试。
 > 仓库地址：https://github.com/2321295580/dsh-today-taskboard
 
 ## 安装
 
-**要求**：可运行插件的 DSH Desktop；「弹到桌面」的独立桌面小窗需要本机有 Microsoft Edge 或 Google Chrome（没有时会退回默认浏览器标签页）。提醒和自启动都依赖 DSH 正在运行。
+**要求**：DSH Desktop 0.4.0-rc.2 或更新版本（`engines.dsh` 声明为 `^0.4.0-rc.2`；0.3.x 请安装仓库的 v1.16.0 标签）；「弹到桌面」的独立桌面小窗需要本机有 Microsoft Edge 或 Google Chrome（没有时会退回默认浏览器标签页）。提醒和自启动都依赖 DSH 正在运行。
 
 **从 GitHub 安装**：在 DSH 的插件页 / 插件市场添加本仓库地址，或使用 DSH 支持的 GitHub 源码包安装方式（pnpm spec：`github:2321295580/dsh-today-taskboard`）。收录进 `awesome-dsh-plugin` 后，可以直接在 DSH 插件市场搜索「可安的今日任务栏」安装。
 
@@ -186,3 +186,8 @@ description:
 - **自动化测试**：仓库现在自带 `tests/`（10 个零依赖 Node 测试文件，覆盖任务分层与状态、任务独立用量计量、免打扰与提醒、会话偏好、权重与报告、工具接口等）。在仓库根目录运行 `npm test`（或 `node tests/run-all.mjs`）即可一次跑完；测试只写入 `tests/.work/` 临时目录，不碰你真实的 `~/.dsh/today-taskboard/`。
 - **GitHub Actions**：`.github/workflows/tests.yml` 会在 push 到 `main`、向 `main` 提 Pull Request 或手动触发时，用 Node 22 与 Node 24 两个版本在 Ubuntu 上运行 `npm test`。点仓库页的 Actions 页签可以看见最近一次结果。
 - **安装前先看代码**：本插件会读写 `~/.dsh/today-taskboard/`、调用 DSH 的会话与工具服务，并在你点「弹到桌面」时启动本机 Edge/Chrome 独立窗。DSH 若提示第三方插件是否信任，请先确认你信任这个仓库，再允许它运行；不放心可以先看 `index.js`、`client.js`、`window.js`，再把插件启用。
+
+## DSH 0.4 兼容更新（1.17）
+
+- **修复升级 DSH 后任务栏不加载**：DSH 升到 `0.4.0-rc.2` 后，旧包声明的 `engines.dsh: ^0.3.0-rc.4` 让任务栏在宿主侧被标记为 `incompatible-version`，任务栏、桌面窗和 `today_taskboard` 工具都不会加载。1.17 将要求改为 `^0.4.0-rc.2`，版本号升至 1.17.0。
+- 对照本地 0.4 升级指南检查了任务栏用到的接口：`webServer.register`、`tools.register`、`systemPrompt.section`、`sessionController/sessionQuery`、`workspace.json` 的读取方式以及客户端 `slots`/`locale` 均未发现需要改写的破坏性变更；本次为兼容声明与版本更新，然后在 0.4.0-rc.2 上实测加载、浮层和桌面窗。
